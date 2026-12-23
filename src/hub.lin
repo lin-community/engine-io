@@ -1,0 +1,973 @@
+//! Single-owner Engine.IO hub actor: Channel-driven session table, polling and WebSocket state,
+//! bounded event/command queues, heartbeat ticks, and upgrade bookkeeping.
+
+@file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import std.http
+import std.net
+import std.strings
+import std.time
+
+pub struct HttpReply {
+	pub status: I64
+	pub statusText: String
+	pub contentType: String
+	pub extraHeaders: List[struct(String, String)]
+	pub body: String
+}
+
+pub enum WsOut {
+	Text(String)
+	Binary(List[U8])
+	Close
+}
+
+pub enum WsInbound {
+	Text(String)
+	Binary(List[U8])
+	Closed(String)
+}
+
+pub enum WsDecision {
+	Accept {
+		session: I64
+		out: Sender[WsOut]
+	}
+	Reject {
+		status: I64
+		statusText: String
+		contentType: String
+		body: String
+	}
+}
+
+pub enum HubMsg {
+	HttpReq {
+		head: HttpHead
+		reply: Sender[HttpReply]
+	}
+	WsUpgrade {
+		req: http.Request
+		query: List[struct(String, String)]
+		leftover: List[U8]
+		out: Sender[WsOut]
+		inbound: Sender[WsInbound]
+		decision: Sender[WsDecision]
+	}
+	WsInbound {
+		session: I64
+		msg: WsInbound
+	}
+	WsOutClosed {
+		session: I64
+	}
+}
+
+struct HubState {
+	sessions: Map[I64, EngineIoSession]
+	sidToSession: Map[String, I64]
+	pendingPoll: Map[I64, Sender[HttpReply]]
+	wsOut: Map[I64, Sender[WsOut]]
+	upgradeProbe: Map[I64, struct(I64, Bool)]
+	nextSession: I64
+	epoch: time.Instant
+	stats: EngineIoStats
+	pollSince: Map[I64, I64]
+	upgradeToken: I64
+}
+
+fun HubZeroStats() -> EngineIoStats {
+	EngineIoStats{
+		totalConnections: 0
+		activeSessions: 0
+		droppedEvents: 0
+		rejectedHandshakes: 0
+		wsUpgrades: 0
+		badRequests: 0
+	}
+}
+
+fun HubNowMs(state: HubState) -> I64 {
+	state.epoch.Elapsed().AsMillis()
+}
+
+fun HubStateIs(s: EngineIoSession, st: SessionTransportState) -> Bool {
+	match s.state {
+		.Polling => {
+			match st {
+				.Polling => true
+				_ => false
+			}
+		}
+		.Upgrading => {
+			match st {
+				.Upgrading => true
+				_ => false
+			}
+		}
+		.WebSocket => {
+			match st {
+				.WebSocket => true
+				_ => false
+			}
+		}
+		.Closed => {
+			match st {
+				.Closed => true
+				_ => false
+			}
+		}
+	}
+}
+
+fun EmitEvent(var state: HubState, evTx: Sender[EngineIoEvent], ev: EngineIoEvent) {
+	match evTx.TrySend(ev) {
+		.Ok => {}
+		.Full => {
+			state.stats.droppedEvents += 1
+		}
+		.Closed => {
+			state.stats.droppedEvents += 1
+		}
+	}
+}
+
+fun MakeReply(opts: EngineIoOptions, status: I64, statusText: String, contentType: String, body: String) -> HttpReply {
+	HttpReply{
+		status: status
+		statusText: statusText
+		contentType: contentType
+		extraHeaders: CorsHeaders(opts)
+		body: body
+	}
+}
+
+fun SendRawReply(opts: EngineIoOptions, reply: Sender[HttpReply], status: I64, statusText: String, contentType: String, body: String) {
+	_ = reply.TrySend(MakeReply(opts, status, statusText, contentType, body))
+}
+
+fun SendErrorCode(var state: HubState, opts: EngineIoOptions, reply: Sender[HttpReply], code: I64) {
+	state.stats.badRequests += 1
+	let r = ErrorResponse(code, ErrorMessage(code))
+	_ = reply.TrySend(HttpReply{
+		status: r.0
+		statusText: r.1
+		contentType: r.2
+		extraHeaders: CorsHeaders(opts)
+		body: r.3
+	})
+}
+
+fun WsOutTry(var state: HubState, session: I64, out: WsOut) {
+	match state.wsOut.Get(session) {
+		.Some(tx) => {
+			match tx.TrySend(out) {
+				.Ok => {}
+				.Full => {
+					state.stats.droppedEvents += 1
+				}
+				.Closed => {}
+			}
+		}
+		.None => {}
+	}
+}
+
+fun WsSendText(var state: HubState, session: I64, text: String) {
+	WsOutTry(var state, session, WsOut.Text(text))
+}
+
+fun PacketToWsOut(p: EngineIoPacket) -> WsOut {
+	match p {
+		.MessageBinary(data) => WsOut.Binary(data)
+		_ => {
+			match EncodePacketText(p) {
+				.Ok(t) => WsOut.Text(t)
+				.Err(_) => WsOut.Close
+			}
+		}
+	}
+}
+
+fun CloseSessionHub(var state: HubState, opts: EngineIoOptions, evTx: Sender[EngineIoEvent], session: I64, reason: String, sendClosePacket: Bool) {
+	let s = match state.sessions.Get(session) {
+		.Some(v) => v
+		.None => return
+	}
+	_ = state.sessions.Delete(session)
+	_ = state.sidToSession.Delete(s.sid)
+	state.stats.activeSessions -= 1
+	match state.wsOut.Get(session) {
+		.Some(tx) => {
+			if sendClosePacket {
+				_ = tx.TrySend(WsOut.Text("1"))
+			}
+			_ = tx.TrySend(WsOut.Close)
+		}
+		.None => {}
+	}
+	_ = state.wsOut.Delete(session)
+	_ = state.upgradeProbe.Delete(session)
+	match state.pendingPoll.Get(session) {
+		.Some(pollTx) => {
+			_ = pollTx.TrySend(MakeReply(opts, 200, "OK", "text/plain; charset=UTF-8", "1"))
+		}
+		.None => {}
+	}
+	_ = state.pendingPoll.Delete(session)
+	_ = state.pollSince.Delete(session)
+	EmitEvent(var state, evTx, EngineIoEvent.Disconnected{ session: session; reason: reason })
+}
+
+fun RevertUpgradeToPolling(var state: HubState, opts: EngineIoOptions, session: I64, sendClose: Bool) {
+	let s = match state.sessions.Get(session) {
+		.Some(v) => v
+		.None => return
+	}
+	let isUpgrading = HubStateIs(s, .Upgrading)
+	if !isUpgrading { return }
+	if sendClose {
+		WsOutTry(var state, session, WsOut.Close)
+	}
+	_ = state.wsOut.Delete(session)
+	_ = state.upgradeProbe.Delete(session)
+	var sess = s
+	sess.state = .Polling
+	sess.upgradeSinceMs = 0
+	state.sessions.Set(session, sess)
+	match state.pendingPoll.Get(session) {
+		.Some(pollTx) => {
+			_ = pollTx.TrySend(MakeReply(opts, 200, "OK", "text/plain; charset=UTF-8", "6"))
+		}
+		.None => {}
+	}
+	_ = state.pendingPoll.Delete(session)
+	_ = state.pollSince.Delete(session)
+}
+
+fun EncodeSinglePayloadPacket(p: EngineIoPacket) -> String ! EngineIoError {
+	let one: List[EngineIoPacket] = [p]
+	EncodePollingPayload(one)
+}
+
+/// Takes all (or a maxPayload-bounded prefix) of the session outbox and replies to `reply`.
+fun TakeOutboxAndReply(var state: HubState, opts: EngineIoOptions, evTx: Sender[EngineIoEvent], session: I64, reply: Sender[HttpReply]) {
+	let s = match state.sessions.Get(session) {
+		.Some(v) => v
+		.None => {
+			SendErrorCode(var state, opts, reply, 1)
+			return
+		}
+	}
+	let packets = s.outbox
+	if packets.Len() == 0 {
+		SendRawReply(opts, reply, 200, "OK", "text/plain; charset=UTF-8", "6")
+		return
+	}
+	let sb = StringBuilder.WithCapacity(128)
+	let remaining: List[EngineIoPacket] = []
+	var totalLen: I64 = 0
+	var selected: I64 = 0
+	var overflowed = false
+	var singleTooLarge = false
+	var i: I64 = 0
+	for i < packets.Len() {
+		let p = packets[i]
+		if overflowed {
+			remaining.Push(p)
+		} else {
+			let enc = match EncodeSinglePayloadPacket(p) {
+				.Ok(v) => v
+				.Err(_) => ""
+			}
+			let addLen = enc.Len() + (if selected > 0 { 1 } else { 0 })
+			if selected == 0 && enc.Len() > opts.maxPayloadBytes {
+				singleTooLarge = true
+				overflowed = true
+			} else if selected > 0 && totalLen + addLen > opts.maxPayloadBytes {
+				overflowed = true
+				remaining.Push(p)
+			} else {
+				if selected > 0 {
+					sb.Append("\x1E")
+				}
+				sb.Append(enc)
+				totalLen += addLen
+				selected += 1
+			}
+		}
+		i += 1
+	}
+	if singleTooLarge {
+		var sess = s
+		sess.outbox = remaining
+		state.sessions.Set(session, sess)
+		CloseSessionHub(var state, opts, evTx, session, "message too large", false)
+		SendRawReply(opts, reply, 200, "OK", "text/plain; charset=UTF-8", "1")
+		return
+	}
+	var sess = s
+	sess.outbox = remaining
+	state.sessions.Set(session, sess)
+	SendRawReply(opts, reply, 200, "OK", "text/plain; charset=UTF-8", sb.Build())
+}
+
+fun HandlePollingGet(var state: HubState, opts: EngineIoOptions, evTx: Sender[EngineIoEvent], req: http.Request, params: List[struct(String, String)], reply: Sender[HttpReply], nowMs: I64) {
+	let sid = QueryGet(params, "sid")
+	if sid == "" {
+		if state.sessions.Len() >= opts.maxSessions {
+			state.stats.rejectedHandshakes += 1
+			SendRawReply(opts, reply, 503, "Service Unavailable", "text/plain; charset=UTF-8", "server full")
+			return
+		}
+		let newSid = match GenerateSid() {
+			.Ok(v) => v
+			.Err(_) => {
+				SendRawReply(opts, reply, 503, "Service Unavailable", "text/plain; charset=UTF-8", "sid generation failed")
+				return
+			}
+		}
+		let id = state.nextSession
+		state.nextSession += 1
+		let sess = EngineIoSession.New(id, newSid, .Polling, nowMs)
+		state.sessions.Set(id, sess)
+		state.sidToSession.Set(newSid, id)
+		state.stats.totalConnections += 1
+		state.stats.activeSessions += 1
+		let up: List[String] = if opts.allowWebSocket { ["websocket"] } else { [] }
+		let body = "0" + BuildOpenPayload(opts, newSid, up)
+		EmitEvent(var state, evTx, EngineIoEvent.Connected{ session: id; sid: newSid; transport: .Polling })
+		SendRawReply(opts, reply, 200, "OK", "text/plain; charset=UTF-8", body)
+		return
+	}
+	let id = match state.sidToSession.Get(sid) {
+		.Some(v) => v
+		.None => {
+			state.stats.rejectedHandshakes += 1
+			SendErrorCode(var state, opts, reply, 1)
+			return
+		}
+	}
+	let s = match state.sessions.Get(id) {
+		.Some(v) => v
+		.None => {
+			SendErrorCode(var state, opts, reply, 1)
+			return
+		}
+	}
+	if HubStateIs(s, .WebSocket) {
+		SendErrorCode(var state, opts, reply, 3)
+		return
+	}
+	if HubStateIs(s, .Closed) {
+		SendErrorCode(var state, opts, reply, 1)
+		return
+	}
+	if state.pendingPoll.Get(id).IsSome() {
+		SendErrorCode(var state, opts, reply, 3)
+		return
+	}
+	if s.outbox.Len() > 0 {
+		TakeOutboxAndReply(var state, opts, evTx, id, reply)
+		return
+	}
+	state.pendingPoll.Set(id, reply)
+	state.pollSince.Set(id, nowMs)
+}
+
+fun HandlePollingPost(var state: HubState, opts: EngineIoOptions, evTx: Sender[EngineIoEvent], req: http.Request, params: List[struct(String, String)], reply: Sender[HttpReply], nowMs: I64) {
+	let sid = QueryGet(params, "sid")
+	if sid == "" {
+		state.stats.rejectedHandshakes += 1
+		SendErrorCode(var state, opts, reply, 3)
+		return
+	}
+	let id = match state.sidToSession.Get(sid) {
+		.Some(v) => v
+		.None => {
+			state.stats.rejectedHandshakes += 1
+			SendErrorCode(var state, opts, reply, 1)
+			return
+		}
+	}
+	let s = match state.sessions.Get(id) {
+		.Some(v) => v
+		.None => {
+			SendErrorCode(var state, opts, reply, 1)
+			return
+		}
+	}
+	if HubStateIs(s, .WebSocket) {
+		SendErrorCode(var state, opts, reply, 3)
+		return
+	}
+	if HubStateIs(s, .Closed) {
+		SendErrorCode(var state, opts, reply, 1)
+		return
+	}
+	let body = req.body
+	if body.Len() == 0 {
+		SendErrorCode(var state, opts, reply, 3)
+		return
+	}
+	if body.Len() > opts.maxPayloadBytes {
+		state.stats.badRequests += 1
+		SendRawReply(opts, reply, 413, "Payload Too Large", "text/plain; charset=UTF-8", "payload too large")
+		CloseSessionHub(var state, opts, evTx, id, "payload too large", false)
+		return
+	}
+	let packets = match DecodePollingPayload(body) {
+		.Ok(v) => v
+		.Err(_) => {
+			SendErrorCode(var state, opts, reply, 3)
+			CloseSessionHub(var state, opts, evTx, id, "bad payload", false)
+			return
+		}
+	}
+	var i: I64 = 0
+	for i < packets.Len() {
+		HandleSessionPacket(var state, opts, evTx, id, packets[i])
+		i += 1
+	}
+	SendRawReply(opts, reply, 200, "OK", "text/plain; charset=UTF-8", "ok")
+}
+
+fun HandleSessionPacket(var state: HubState, opts: EngineIoOptions, evTx: Sender[EngineIoEvent], session: I64, p: EngineIoPacket) {
+	let s = match state.sessions.Get(session) {
+		.Some(v) => v
+		.None => return
+	}
+	match p {
+		.Open(_) => {
+			CloseSessionHub(var state, opts, evTx, session, "protocol error", true)
+		}
+		.Close => {
+			CloseSessionHub(var state, opts, evTx, session, "client close", false)
+		}
+		.Ping(d) => {
+			if HubStateIs(s, .WebSocket) {
+				WsSendText(var state, session, "3" + d)
+			} else {
+				var sess = s
+				sess.outbox.Push(EngineIoPacket.Pong(d))
+				state.sessions.Set(session, sess)
+			}
+		}
+		.Pong(_d) => {
+			var sess = s
+			sess.HandlePong()
+			state.sessions.Set(session, sess)
+		}
+		.MessageText(text) => {
+			if text.Len() > opts.maxPayloadBytes {
+				CloseSessionHub(var state, opts, evTx, session, "message too large", false)
+			} else {
+				EmitEvent(var state, evTx, EngineIoEvent.MessageText{ session: session; text: text })
+			}
+		}
+		.MessageBinary(data) => {
+			if data.Len() > opts.maxPayloadBytes {
+				CloseSessionHub(var state, opts, evTx, session, "message too large", false)
+			} else {
+				EmitEvent(var state, evTx, EngineIoEvent.MessageBinary{ session: session; data: data })
+			}
+		}
+		.Upgrade => {}
+		.Noop => {}
+	}
+}
+
+fun HeaderEqualsCI(req: http.Request, name: String, expected: String) -> Bool {
+	match req.Header(name) {
+		.Some(v) => v.Trim().ToAsciiLower() == expected
+		.None => false
+	}
+}
+
+fun RejectWsDecision(decision: Sender[WsDecision], status: I64, statusText: String, contentType: String, body: String) {
+	_ = decision.TrySend(WsDecision.Reject{
+		status: status
+		statusText: statusText
+		contentType: contentType
+		body: body
+	})
+}
+
+fun RejectWsError(var state: HubState, decision: Sender[WsDecision], code: I64) {
+	state.stats.badRequests += 1
+	let r = ErrorResponse(code, ErrorMessage(code))
+	RejectWsDecision(decision, r.0, r.1, r.2, r.3)
+}
+
+fun HandleWsUpgrade(var state: HubState, opts: EngineIoOptions, evTx: Sender[EngineIoEvent], req: http.Request, query: List[struct(String, String)], out: Sender[WsOut], decision: Sender[WsDecision], nowMs: I64) {
+	if !opts.allowWebSocket {
+		state.stats.rejectedHandshakes += 1
+		RejectWsError(var state, decision, 0)
+		return
+	}
+	let transport = QueryGet(query, "transport")
+	if transport != "websocket" {
+		state.stats.rejectedHandshakes += 1
+		RejectWsError(var state, decision, 0)
+		return
+	}
+	let eio = QueryGet(query, "EIO")
+	if eio == "" {
+		state.stats.rejectedHandshakes += 1
+		RejectWsError(var state, decision, 3)
+		return
+	}
+	if eio != "4" {
+		state.stats.rejectedHandshakes += 1
+		RejectWsError(var state, decision, 5)
+		return
+	}
+	if req.method != "GET" {
+		state.stats.rejectedHandshakes += 1
+		RejectWsError(var state, decision, 2)
+		return
+	}
+	if !HeaderEqualsCI(req, "Upgrade", "websocket") {
+		state.stats.rejectedHandshakes += 1
+		RejectWsError(var state, decision, 3)
+		return
+	}
+	let sid = QueryGet(query, "sid")
+	if sid == "" {
+		if state.sessions.Len() >= opts.maxSessions {
+			state.stats.rejectedHandshakes += 1
+			RejectWsDecision(decision, 503, "Service Unavailable", "text/plain; charset=UTF-8", "server full")
+			return
+		}
+		let newSid = match GenerateSid() {
+			.Ok(v) => v
+			.Err(_) => {
+				RejectWsDecision(decision, 503, "Service Unavailable", "text/plain; charset=UTF-8", "sid generation failed")
+				return
+			}
+		}
+		let id = state.nextSession
+		state.nextSession += 1
+		let sess = EngineIoSession.New(id, newSid, .WebSocket, nowMs)
+		state.sessions.Set(id, sess)
+		state.sidToSession.Set(newSid, id)
+		state.stats.totalConnections += 1
+		state.stats.activeSessions += 1
+		state.wsOut.Set(id, out)
+		let accepted = match decision.TrySend(WsDecision.Accept{ session: id; out: out }) {
+			.Ok => true
+			.Full => false
+			.Closed => false
+		}
+		if !accepted {
+			_ = state.sessions.Delete(id)
+			_ = state.sidToSession.Delete(newSid)
+			_ = state.wsOut.Delete(id)
+			state.stats.activeSessions -= 1
+			return
+		}
+		let emptyUpgrades: List[String] = []
+		let openBody = "0" + BuildOpenPayload(opts, newSid, emptyUpgrades)
+		WsSendText(var state, id, openBody)
+		EmitEvent(var state, evTx, EngineIoEvent.Connected{ session: id; sid: newSid; transport: .WebSocket })
+		return
+	}
+	let id = match state.sidToSession.Get(sid) {
+		.Some(v) => v
+		.None => {
+			state.stats.rejectedHandshakes += 1
+			RejectWsError(var state, decision, 1)
+			return
+		}
+	}
+	let s = match state.sessions.Get(id) {
+		.Some(v) => v
+		.None => {
+			state.stats.rejectedHandshakes += 1
+			RejectWsError(var state, decision, 1)
+			return
+		}
+	}
+	if !HubStateIs(s, .Polling) {
+		state.stats.rejectedHandshakes += 1
+		RejectWsError(var state, decision, 1)
+		return
+	}
+	let accepted = match decision.TrySend(WsDecision.Accept{ session: id; out: out }) {
+		.Ok => true
+		.Full => false
+		.Closed => false
+	}
+	if !accepted { return }
+	var sess = s
+	sess.state = .Upgrading
+	sess.upgradeSinceMs = nowMs
+	state.sessions.Set(id, sess)
+	state.wsOut.Set(id, out)
+	state.upgradeToken += 1
+	let token = state.upgradeToken
+	state.upgradeProbe.Set(id, .(token, false))
+}
+
+fun HandleWsInboundText(var state: HubState, opts: EngineIoOptions, evTx: Sender[EngineIoEvent], session: I64, text: String) {
+	let s = match state.sessions.Get(session) {
+		.Some(v) => v
+		.None => return
+	}
+	if HubStateIs(s, .WebSocket) {
+		match DecodePacketText(text) {
+			.Ok(p) => HandleSessionPacket(var state, opts, evTx, session, p)
+			.Err(_) => CloseSessionHub(var state, opts, evTx, session, "protocol error", true)
+		}
+		return
+	}
+	if !HubStateIs(s, .Upgrading) { return }
+	let isProbeSeen = match state.upgradeProbe.Get(session) {
+		.Some(p) => p.1
+		.None => false
+	}
+	if !isProbeSeen {
+		if text == "2probe" {
+			match state.upgradeProbe.Get(session) {
+				.Some(p) => {
+					state.upgradeProbe.Set(session, .(p.0, true))
+				}
+				.None => {}
+			}
+			WsSendText(var state, session, "3probe")
+			match state.pendingPoll.Get(session) {
+				.Some(pollTx) => {
+					_ = pollTx.TrySend(MakeReply(opts, 200, "OK", "text/plain; charset=UTF-8", "6"))
+				}
+				.None => {}
+			}
+			_ = state.pendingPoll.Delete(session)
+			_ = state.pollSince.Delete(session)
+		} else {
+			RevertUpgradeToPolling(var state, opts, session, true)
+		}
+		return
+	}
+	if text == "5" {
+		let pendingPackets = s.outbox
+		let empty: List[EngineIoPacket] = []
+		var sess = s
+		sess.state = .WebSocket
+		sess.upgradeSinceMs = 0
+		sess.outbox = empty
+		state.sessions.Set(session, sess)
+		state.stats.wsUpgrades += 1
+		_ = state.upgradeProbe.Delete(session)
+		var i: I64 = 0
+		for i < pendingPackets.Len() {
+			WsOutTry(var state, session, PacketToWsOut(pendingPackets[i]))
+			i += 1
+		}
+		return
+	}
+	if text == "2probe" {
+		WsSendText(var state, session, "3probe")
+		return
+	}
+	// Any other text before upgrade completion is ignored (waiting for "5").
+}
+
+fun HandleWsInboundBinary(var state: HubState, opts: EngineIoOptions, evTx: Sender[EngineIoEvent], session: I64, data: List[U8]) {
+	let s = match state.sessions.Get(session) {
+		.Some(v) => v
+		.None => return
+	}
+	if !HubStateIs(s, .WebSocket) { return }
+	if data.Len() > opts.maxPayloadBytes {
+		CloseSessionHub(var state, opts, evTx, session, "message too large", false)
+		return
+	}
+	EmitEvent(var state, evTx, EngineIoEvent.MessageBinary{ session: session; data: data })
+}
+
+fun HandleWsInbound(var state: HubState, opts: EngineIoOptions, evTx: Sender[EngineIoEvent], session: I64, msg: WsInbound) {
+	match msg {
+		.Text(text) => HandleWsInboundText(var state, opts, evTx, session, text)
+		.Binary(data) => HandleWsInboundBinary(var state, opts, evTx, session, data)
+		.Closed(reason) => {
+			let s = match state.sessions.Get(session) {
+				.Some(v) => v
+				.None => return
+			}
+			if HubStateIs(s, .Upgrading) {
+				RevertUpgradeToPolling(var state, opts, session, false)
+			} else if HubStateIs(s, .WebSocket) {
+				CloseSessionHub(var state, opts, evTx, session, reason, false)
+			}
+		}
+	}
+}
+
+fun HandleWsOutClosed(var state: HubState, opts: EngineIoOptions, evTx: Sender[EngineIoEvent], session: I64) {
+	let s = match state.sessions.Get(session) {
+		.Some(v) => v
+		.None => return
+	}
+	if HubStateIs(s, .Upgrading) {
+		RevertUpgradeToPolling(var state, opts, session, false)
+	} else if HubStateIs(s, .WebSocket) {
+		CloseSessionHub(var state, opts, evTx, session, "transport error", false)
+	}
+}
+
+fun HandleHubMsg(var state: HubState, opts: EngineIoOptions, evTx: Sender[EngineIoEvent], msg: HubMsg, nowMs: I64) {
+	match msg {
+		.HttpReq{ head; reply } => {
+			let split = SplitPathQuery(head.req.path)
+			let params = ParseQuery(split.1)
+			let transport = QueryGet(params, "transport")
+			if transport != "polling" && transport != "websocket" {
+				state.stats.rejectedHandshakes += 1
+				SendErrorCode(var state, opts, reply, 0)
+				return
+			}
+			let eio = QueryGet(params, "EIO")
+			if eio == "" {
+				state.stats.rejectedHandshakes += 1
+				SendErrorCode(var state, opts, reply, 3)
+				return
+			}
+			if eio != "4" {
+				state.stats.rejectedHandshakes += 1
+				SendErrorCode(var state, opts, reply, 5)
+				return
+			}
+			if transport == "websocket" {
+				state.stats.rejectedHandshakes += 1
+				SendErrorCode(var state, opts, reply, 3)
+				return
+			}
+			if !opts.allowPolling {
+				state.stats.rejectedHandshakes += 1
+				SendErrorCode(var state, opts, reply, 0)
+				return
+			}
+			let method = head.req.method
+			if method == "GET" {
+				HandlePollingGet(var state, opts, evTx, head.req, params, reply, nowMs)
+			} else if method == "POST" {
+				HandlePollingPost(var state, opts, evTx, head.req, params, reply, nowMs)
+			} else {
+				state.stats.rejectedHandshakes += 1
+				SendErrorCode(var state, opts, reply, 2)
+			}
+		}
+		.WsUpgrade{ req; query; leftover; out; inbound; decision } => {
+			_ = leftover
+			_ = inbound
+			HandleWsUpgrade(var state, opts, evTx, req, query, out, decision, nowMs)
+		}
+		.WsInbound{ session; msg: inboundMsg } => {
+			HandleWsInbound(var state, opts, evTx, session, inboundMsg)
+		}
+		.WsOutClosed{ session } => {
+			HandleWsOutClosed(var state, opts, evTx, session)
+		}
+	}
+}
+
+fun HandleCommand(var state: HubState, opts: EngineIoOptions, evTx: Sender[EngineIoEvent], cmd: EngineIoCommand, listener: net.TcpListener) -> Bool {
+	match cmd {
+		.SendText{ session; text } => {
+			if state.sessions.Get(session).IsNone() { return false }
+			if text.Len() > opts.maxPayloadBytes {
+				CloseSessionHub(var state, opts, evTx, session, "message too large", false)
+				return false
+			}
+			let s = match state.sessions.Get(session) {
+				.Some(v) => v
+				.None => return false
+			}
+			if HubStateIs(s, .WebSocket) {
+				WsSendText(var state, session, "4" + text)
+			} else {
+				var sess = s
+				sess.outbox.Push(EngineIoPacket.MessageText(text))
+				state.sessions.Set(session, sess)
+			}
+			false
+		}
+		.SendBinary{ session; data } => {
+			if state.sessions.Get(session).IsNone() { return false }
+			if data.Len() > opts.maxPayloadBytes {
+				CloseSessionHub(var state, opts, evTx, session, "message too large", false)
+				return false
+			}
+			let s = match state.sessions.Get(session) {
+				.Some(v) => v
+				.None => return false
+			}
+			if HubStateIs(s, .WebSocket) {
+				WsOutTry(var state, session, WsOut.Binary(data))
+			} else {
+				var sess = s
+				sess.outbox.Push(EngineIoPacket.MessageBinary(data))
+				state.sessions.Set(session, sess)
+			}
+			false
+		}
+		.CloseSession{ session; reason } => {
+			CloseSessionHub(var state, opts, evTx, session, reason, true)
+			false
+		}
+		.GetStats{ reply } => {
+			_ = reply.TrySend(state.stats)
+			false
+		}
+		.Shutdown => {
+			let ids = state.sessions.Keys()
+			var i: I64 = 0
+			for i < ids.Len() {
+				CloseSessionHub(var state, opts, evTx, ids[i], "server close", false)
+				i += 1
+			}
+			var l = listener
+			l.Close()
+			true
+		}
+	}
+}
+
+fun DrainCommands(var state: HubState, opts: EngineIoOptions, evTx: Sender[EngineIoEvent], cmdRx: Receiver[EngineIoCommand], listener: net.TcpListener) -> Bool {
+	for true {
+		match cmdRx.TryRecv() {
+			.Ok(cmd) => {
+				if HandleCommand(var state, opts, evTx, cmd, listener) { return true }
+			}
+			.Empty => return false
+			.Closed => return false
+		}
+	}
+	false
+}
+
+fun HubTick(var state: HubState, opts: EngineIoOptions, evTx: Sender[EngineIoEvent], nowMs: I64) {
+	// 1) Upgrade timeouts.
+	let ids = state.sessions.Keys()
+	var i: I64 = 0
+	for i < ids.Len() {
+		let id = ids[i]
+		match state.sessions.Get(id) {
+			.Some(s) => {
+				if HubStateIs(s, .Upgrading) && nowMs - s.upgradeSinceMs >= opts.upgradeTimeoutMs {
+					RevertUpgradeToPolling(var state, opts, id, true)
+				}
+			}
+			.None => {}
+		}
+		i += 1
+	}
+	// 2) Heartbeat pings and timeouts.
+	var j: I64 = 0
+	for j < ids.Len() {
+		let id = ids[j]
+		match state.sessions.Get(id) {
+			.Some(s) => {
+				if s.ShouldTimeout(opts, nowMs) {
+					CloseSessionHub(var state, opts, evTx, id, "ping timeout", false)
+				} else if s.ShouldSendPing(opts, nowMs) {
+					var sess = s
+					if HubStateIs(s, .WebSocket) {
+						WsSendText(var state, id, "2")
+					} else {
+						sess.outbox.Push(EngineIoPacket.Ping(""))
+					}
+					sess.MarkPingSent(nowMs)
+					state.sessions.Set(id, sess)
+				}
+			}
+			.None => {}
+		}
+		j += 1
+	}
+	// 3) Release pending polling GETs on outbox activity or hold timeout.
+	let pollIds = state.pendingPoll.Keys()
+	var k: I64 = 0
+	for k < pollIds.Len() {
+		let id = pollIds[k]
+		let pollTx = match state.pendingPoll.Get(id) {
+			.Some(t) => t
+			.None => {
+				k += 1
+				continue
+			}
+		}
+		let s = match state.sessions.Get(id) {
+			.Some(v) => v
+			.None => {
+				_ = state.pendingPoll.Delete(id)
+				_ = state.pollSince.Delete(id)
+				_ = pollTx.TrySend(MakeReply(opts, 200, "OK", "text/plain; charset=UTF-8", "1"))
+				k += 1
+				continue
+			}
+		}
+		if s.outbox.Len() > 0 {
+			_ = state.pendingPoll.Delete(id)
+			_ = state.pollSince.Delete(id)
+			TakeOutboxAndReply(var state, opts, evTx, id, pollTx)
+		} else {
+			let since = state.pollSince.GetOr(id, 0)
+			if nowMs - since >= opts.pollingHoldMs {
+				_ = state.pendingPoll.Delete(id)
+				_ = state.pollSince.Delete(id)
+				_ = pollTx.TrySend(MakeReply(opts, 200, "OK", "text/plain; charset=UTF-8", "6"))
+			}
+		}
+		k += 1
+	}
+}
+
+pub fun HubLoop(opts: EngineIoOptions, cmdRx: Receiver[EngineIoCommand], evTx: Sender[EngineIoEvent], hubRx: Receiver[HubMsg], listener: net.TcpListener) -> Unit {
+	let sessions: Map[I64, EngineIoSession] = [:]
+	let sidToSession: Map[String, I64] = [:]
+	let pendingPoll: Map[I64, Sender[HttpReply]] = [:]
+	let wsOut: Map[I64, Sender[WsOut]] = [:]
+	let upgradeProbe: Map[I64, struct(I64, Bool)] = [:]
+	let pollSince: Map[I64, I64] = [:]
+	var state = HubState{
+		sessions: sessions
+		sidToSession: sidToSession
+		pendingPoll: pendingPoll
+		wsOut: wsOut
+		upgradeProbe: upgradeProbe
+		nextSession: 1
+		epoch: time.Instant.Now()
+		stats: HubZeroStats()
+		pollSince: pollSince
+		upgradeToken: 0
+	}
+	var running = true
+	for running {
+		if DrainCommands(var state, opts, evTx, cmdRx, listener) { break }
+		var closed = false
+		for true {
+			match hubRx.TryRecv() {
+				.Ok(msg) => {
+					HandleHubMsg(var state, opts, evTx, msg, HubNowMs(state))
+				}
+				.Empty => break
+				.Closed => {
+					closed = true
+					break
+				}
+			}
+		}
+		if closed { break }
+		HubTick(var state, opts, evTx, HubNowMs(state))
+		match hubRx.RecvTimeoutMs(5) {
+			.Ok(msg) => {
+				HandleHubMsg(var state, opts, evTx, msg, HubNowMs(state))
+			}
+			.Empty => {}
+			.Closed => {
+				break
+			}
+		}
+	}
+}

@@ -1,0 +1,11 @@
+{
+  "name": "engine-io-interop",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "engine.io-client": "6.6.3"
+  },
+  "scripts": {
+    "test": "node run.mjs"
+  }
+}

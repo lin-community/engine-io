@@ -1,0 +1,166 @@
+//! Public configuration, error, event, and command types for `engine-io`.
+
+pub enum EngineIoTransport {
+	Polling
+	WebSocket
+}
+
+pub enum EngineIoErrorKind {
+	InvalidConfig
+	Bind
+	Io
+	TooLarge
+	Closed
+	BadRequest
+	SessionUnknown
+	UnsupportedVersion
+	Forbidden
+	Protocol
+	Timeout
+}
+
+pub struct EngineIoError {
+	pub kind: EngineIoErrorKind
+	pub message: String
+}
+
+def EngineIoError {
+	pub fun New(kind: EngineIoErrorKind, message: String) -> EngineIoError {
+		EngineIoError{ kind: kind; message: message }
+	}
+
+	pub fun ToString(self) -> String {
+		"engine-io: " + self.message
+	}
+}
+
+pub struct EngineIoOptions {
+	pub path: String = "/socket.io/"
+	pub pingIntervalMs: I64 = 25000
+	pub pingTimeoutMs: I64 = 20000
+	pub maxPayloadBytes: I64 = 1000000
+	pub allowPolling: Bool = true
+	pub allowWebSocket: Bool = true
+	pub maxSessions: I64 = 1024
+	pub pollingHoldMs: I64 = 20000
+	pub upgradeTimeoutMs: I64 = 10000
+	pub maxHttpHeaderBytes: I64 = 8192
+	pub maxHttpBodyBytes: I64 = 1000000
+	pub httpReadTimeoutMs: I64 = 10000
+	pub corsAllowOrigin: String = "*"
+	pub eventQueueCap: I64 = 1024
+	pub commandQueueCap: I64 = 256
+}
+
+def EngineIoOptions {
+	pub fun Default() -> EngineIoOptions {
+		EngineIoOptions{
+			path: "/socket.io/"
+			pingIntervalMs: 25000
+			pingTimeoutMs: 20000
+			maxPayloadBytes: 1000000
+			allowPolling: true
+			allowWebSocket: true
+			maxSessions: 1024
+			pollingHoldMs: 20000
+			upgradeTimeoutMs: 10000
+			maxHttpHeaderBytes: 8192
+			maxHttpBodyBytes: 1000000
+			httpReadTimeoutMs: 10000
+			corsAllowOrigin: "*"
+			eventQueueCap: 1024
+			commandQueueCap: 256
+		}
+	}
+
+	pub fun Validate(self) -> Unit ! EngineIoError {
+		if !self.path.StartsWith("/") {
+			return .Err(EngineIoError.New(.InvalidConfig, "option path: must start with '/'"))
+		}
+		if self.pingIntervalMs < 10 {
+			return .Err(EngineIoError.New(.InvalidConfig, "option pingIntervalMs: must be >= 10"))
+		}
+		if self.pingTimeoutMs < 10 {
+			return .Err(EngineIoError.New(.InvalidConfig, "option pingTimeoutMs: must be >= 10"))
+		}
+		if self.maxPayloadBytes < 1024 || self.maxPayloadBytes > 67108864 {
+			return .Err(EngineIoError.New(.InvalidConfig, "option maxPayloadBytes: must be between 1024 and 67108864"))
+		}
+		if self.pollingHoldMs < 10 {
+			return .Err(EngineIoError.New(.InvalidConfig, "option pollingHoldMs: must be >= 10"))
+		}
+		if self.upgradeTimeoutMs < 10 {
+			return .Err(EngineIoError.New(.InvalidConfig, "option upgradeTimeoutMs: must be >= 10"))
+		}
+		if self.maxHttpHeaderBytes < 256 || self.maxHttpHeaderBytes > 65536 {
+			return .Err(EngineIoError.New(.InvalidConfig, "option maxHttpHeaderBytes: must be between 256 and 65536"))
+		}
+		if self.maxHttpBodyBytes < 1024 {
+			return .Err(EngineIoError.New(.InvalidConfig, "option maxHttpBodyBytes: must be >= 1024"))
+		}
+		if self.httpReadTimeoutMs < 10 {
+			return .Err(EngineIoError.New(.InvalidConfig, "option httpReadTimeoutMs: must be >= 10"))
+		}
+		if self.maxSessions < 1 || self.maxSessions > 65535 {
+			return .Err(EngineIoError.New(.InvalidConfig, "option maxSessions: must be between 1 and 65535"))
+		}
+		if self.eventQueueCap < 16 || self.eventQueueCap > 65536 {
+			return .Err(EngineIoError.New(.InvalidConfig, "option eventQueueCap: must be between 16 and 65536"))
+		}
+		if self.commandQueueCap < 16 || self.commandQueueCap > 4096 {
+			return .Err(EngineIoError.New(.InvalidConfig, "option commandQueueCap: must be between 16 and 4096"))
+		}
+		if !self.allowPolling && !self.allowWebSocket {
+			return .Err(EngineIoError.New(.InvalidConfig, "option allowPolling: at least one transport must be enabled"))
+		}
+		.Ok(.())
+	}
+}
+
+pub enum EngineIoEvent {
+	Connected {
+		session: I64
+		sid: String
+		transport: EngineIoTransport
+	}
+	MessageText {
+		session: I64
+		text: String
+	}
+	MessageBinary {
+		session: I64
+		data: List[U8]
+	}
+	Disconnected {
+		session: I64
+		reason: String
+	}
+}
+
+pub struct EngineIoStats {
+	pub totalConnections: I64
+	pub activeSessions: I64
+	pub droppedEvents: I64
+	pub rejectedHandshakes: I64
+	pub wsUpgrades: I64
+	pub badRequests: I64
+}
+
+pub enum EngineIoCommand {
+	SendText {
+		session: I64
+		text: String
+	}
+	SendBinary {
+		session: I64
+		data: List[U8]
+	}
+	CloseSession {
+		session: I64
+		reason: String
+	}
+	GetStats {
+		reply: Sender[EngineIoStats]
+	}
+	Shutdown
+}

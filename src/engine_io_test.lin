@@ -1,0 +1,604 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.io
+import std.json
+import std.net
+import std.rand
+import std.testing
+import std.time
+
+fun OkStr(t: ^testing.Test, r: String ! EngineIoError, what: String) -> String {
+	match r {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(what + ": " + e.ToString())
+			""
+		}
+	}
+}
+
+fun OkPacket(t: ^testing.Test, r: EngineIoPacket ! EngineIoError, what: String) -> EngineIoPacket {
+	match r {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(what + ": " + e.ToString())
+			EngineIoPacket.Noop
+		}
+	}
+}
+
+fun OkPackets(t: ^testing.Test, r: List[EngineIoPacket] ! EngineIoError, what: String) -> List[EngineIoPacket] {
+	match r {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(what + ": " + e.ToString())
+			let empty: List[EngineIoPacket] = []
+			empty
+		}
+	}
+}
+
+fun OkJson(t: ^testing.Test, r: json.JsonValue ! json.JsonError, what: String) -> json.JsonValue {
+	match r {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(what + ": " + e.ToString())
+			json.JsonValue.Null
+		}
+	}
+}
+
+// ============================================================================
+// E-3 Packet & polling payload codecs
+// ============================================================================
+
+@Test
+fun TestPacketEncodeTextGolden(t: ^testing.Test) {
+	t.Equal(OkStr(t, EncodePacketText(EngineIoPacket.Ping("")), "encode"), "2")
+	t.Equal(OkStr(t, EncodePacketText(EngineIoPacket.Ping("probe")), "encode"), "2probe")
+	t.Equal(OkStr(t, EncodePacketText(EngineIoPacket.Pong("probe")), "encode"), "3probe")
+	t.Equal(OkStr(t, EncodePacketText(EngineIoPacket.MessageText("hello")), "encode"), "4hello")
+	t.Equal(OkStr(t, EncodePacketText(EngineIoPacket.Open("{\"sid\":\"x\"}")), "encode"), "0{\"sid\":\"x\"}")
+	t.Equal(OkStr(t, EncodePacketText(EngineIoPacket.Close), "encode"), "1")
+	t.Equal(OkStr(t, EncodePacketText(EngineIoPacket.Upgrade), "encode"), "5")
+	t.Equal(OkStr(t, EncodePacketText(EngineIoPacket.Noop), "encode"), "6")
+	match EncodePacketText(EngineIoPacket.MessageBinary([1, 2, 3])) {
+		.Ok(_) => t.Fail("MessageBinary must not encode as text")
+		.Err(e) => t.Assert(e.kind == .Protocol, "binary text encode error kind")
+	}
+}
+
+@Test
+fun TestPacketDecodeTextGolden(t: ^testing.Test) {
+	t.Equal(OkPacket(t, DecodePacketText("2"), "decode"), EngineIoPacket.Ping(""))
+	t.Equal(OkPacket(t, DecodePacketText("2probe"), "decode"), EngineIoPacket.Ping("probe"))
+	t.Equal(OkPacket(t, DecodePacketText("3probe"), "decode"), EngineIoPacket.Pong("probe"))
+	t.Equal(OkPacket(t, DecodePacketText("4hello"), "decode"), EngineIoPacket.MessageText("hello"))
+	t.Equal(OkPacket(t, DecodePacketText("0{\"sid\":\"x\"}"), "decode"), EngineIoPacket.Open("{\"sid\":\"x\"}"))
+	t.Equal(OkPacket(t, DecodePacketText("1"), "decode"), EngineIoPacket.Close)
+	t.Equal(OkPacket(t, DecodePacketText("5"), "decode"), EngineIoPacket.Upgrade)
+	t.Equal(OkPacket(t, DecodePacketText("6"), "decode"), EngineIoPacket.Noop)
+	t.Equal(OkPacket(t, DecodePacketText("4"), "decode"), EngineIoPacket.MessageText(""))
+
+	AssertDecodeErr(t, "", "empty packet")
+	AssertDecodeErr(t, "7", "unknown packet type")
+	AssertDecodeErr(t, "9x", "unknown packet type")
+	AssertDecodeErr(t, "1x", "unexpected data for packet type")
+	AssertDecodeErr(t, "5x", "unexpected data for packet type")
+	AssertDecodeErr(t, "6x", "unexpected data for packet type")
+	AssertDecodeErr(t, "bAQ==", "b prefix is only valid in polling payloads")
+}
+
+fun AssertDecodeErr(t: ^testing.Test, input: String, expected: String) {
+	match DecodePacketText(input) {
+		.Ok(_) => t.Fail("expected decode error for: " + input)
+		.Err(e) => t.Equal(e.message, expected)
+	}
+}
+
+@Test
+fun TestPollingPayloadGolden(t: ^testing.Test) {
+	let a: List[EngineIoPacket] = [EngineIoPacket.MessageText("hello"), EngineIoPacket.Ping(""), EngineIoPacket.MessageText("world")]
+	t.Equal(OkStr(t, EncodePollingPayload(a), "payload a"), "4hello\x1E2\x1E4world")
+	let b: List[EngineIoPacket] = [EngineIoPacket.MessageText("hello"), EngineIoPacket.MessageBinary([1, 2, 3, 4])]
+	t.Equal(OkStr(t, EncodePollingPayload(b), "payload b"), "4hello\x1EbAQIDBA==")
+	let empty: List[EngineIoPacket] = []
+	t.Equal(OkStr(t, EncodePollingPayload(empty), "payload empty"), "")
+}
+
+@Test
+fun TestPollingPayloadDecode(t: ^testing.Test) {
+	let a: List[EngineIoPacket] = [EngineIoPacket.MessageText("hello"), EngineIoPacket.Ping(""), EngineIoPacket.MessageText("world")]
+	let aBody = OkStr(t, EncodePollingPayload(a), "payload a")
+	let aDecoded = OkPackets(t, DecodePollingPayload(aBody), "decode a")
+	t.Equal(aDecoded.Len(), 3)
+	t.Equal(aDecoded[0], EngineIoPacket.MessageText("hello"))
+	t.Equal(aDecoded[1], EngineIoPacket.Ping(""))
+	t.Equal(aDecoded[2], EngineIoPacket.MessageText("world"))
+
+	let b: List[EngineIoPacket] = [EngineIoPacket.MessageText("hello"), EngineIoPacket.MessageBinary([1, 2, 3, 4])]
+	let bBody = OkStr(t, EncodePollingPayload(b), "payload b")
+	let bDecoded = OkPackets(t, DecodePollingPayload(bBody), "decode b")
+	t.Equal(bDecoded.Len(), 2)
+	t.Equal(bDecoded[0], EngineIoPacket.MessageText("hello"))
+	match bDecoded[1] {
+		.MessageBinary(data) => {
+			t.Equal(data.Len(), 4)
+			t.Equal(data[0], 1 as U8)
+			t.Equal(data[1], 2 as U8)
+			t.Equal(data[2], 3 as U8)
+			t.Equal(data[3], 4 as U8)
+		}
+		_ => t.Fail("expected binary message")
+	}
+
+	let empty = OkPackets(t, DecodePollingPayload(""), "decode empty")
+	t.Equal(empty.Len(), 0)
+
+	match DecodePollingPayload("4a\x1E\x1E4b") {
+		.Ok(_) => t.Fail("expected error for consecutive separators")
+		.Err(e) => t.Equal(e.message, "empty packet")
+	}
+	match DecodePollingPayload("4a\x1E") {
+		.Ok(_) => t.Fail("expected error for trailing separator")
+		.Err(e) => t.Equal(e.message, "empty packet")
+	}
+	match DecodePollingPayload("b@@@") {
+		.Ok(_) => t.Fail("expected error for invalid base64")
+		.Err(e) => t.Equal(e.message, "invalid base64 binary payload")
+	}
+	match DecodePollingPayload("4a\x1E7") {
+		.Ok(_) => t.Fail("expected error for unknown packet in payload")
+		.Err(e) => t.Equal(e.message, "unknown packet type")
+	}
+	match DecodePollingPayload("bAQ") {
+		.Ok(_) => t.Fail("expected error for truncated base64")
+		.Err(e) => t.Equal(e.message, "invalid base64 binary payload")
+	}
+}
+
+@Test
+fun TestPollingBinaryRoundTrip(t: ^testing.Test) {
+	var rng = rand.Rng.FromSeed(1u64)
+	let raw: List[U8] = []
+	var i: I64 = 0
+	for i < 4 {
+		let w = rng.NextU64()
+		var j: I64 = 0
+		for j < 8 {
+			raw.Push((w >> j as U64 * 8u64 & 0xFFu64) as U8)
+			j += 1
+		}
+		i += 1
+	}
+	t.Equal(raw.Len(), 32)
+	let packets: List[EngineIoPacket] = [EngineIoPacket.MessageBinary(raw)]
+	let body = OkStr(t, EncodePollingPayload(packets), "payload rand")
+	let decoded = OkPackets(t, DecodePollingPayload(body), "decode rand")
+	t.Equal(decoded.Len(), 1)
+	match decoded[0] {
+		.MessageBinary(data) => {
+			t.Equal(data.Len(), 32)
+			var k: I64 = 0
+			var equal = true
+			for k < 32 {
+				if data[k] != raw[k] {
+					equal = false
+				}
+				k += 1
+			}
+			t.Assert(equal, "random 32-byte binary round trip")
+		}
+		_ => t.Fail("expected binary packet")
+	}
+}
+
+// ============================================================================
+// E-2 Options & E-5 Session pure tests
+// ============================================================================
+
+@Test
+fun TestOptionsDefaultsAndValidate(t: ^testing.Test) {
+	let d = EngineIoOptions.Default()
+	t.Equal(d.path, "/socket.io/")
+	t.Equal(d.pingIntervalMs, 25000)
+	t.Equal(d.pingTimeoutMs, 20000)
+	t.Equal(d.maxPayloadBytes, 1000000)
+	t.Assert(d.allowPolling, "polling default")
+	t.Assert(d.allowWebSocket, "ws default")
+	t.Equal(d.maxSessions, 1024)
+	t.Equal(d.pollingHoldMs, 20000)
+	t.Equal(d.upgradeTimeoutMs, 10000)
+	t.Equal(d.maxHttpHeaderBytes, 8192)
+	t.Equal(d.maxHttpBodyBytes, 1000000)
+	t.Equal(d.httpReadTimeoutMs, 10000)
+	t.Equal(d.corsAllowOrigin, "*")
+	t.Equal(d.eventQueueCap, 1024)
+	t.Equal(d.commandQueueCap, 256)
+	match d.Validate() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("default options must validate: " + e.message)
+	}
+
+	// Valid boundary values.
+	let maxPayloadHi = EngineIoOptions{ maxPayloadBytes: 67108864 }
+	t.Assert(maxPayloadHi.Validate().IsOk(), "max payload upper bound")
+	let maxPayloadLo = EngineIoOptions{ maxPayloadBytes: 1024 }
+	t.Assert(maxPayloadLo.Validate().IsOk(), "max payload lower bound")
+	let hdrLo = EngineIoOptions{ maxHttpHeaderBytes: 256 }
+	t.Assert(hdrLo.Validate().IsOk(), "header lower bound")
+	let hdrHi = EngineIoOptions{ maxHttpHeaderBytes: 65536 }
+	t.Assert(hdrHi.Validate().IsOk(), "header upper bound")
+	let evLo = EngineIoOptions{ eventQueueCap: 16 }
+	t.Assert(evLo.Validate().IsOk(), "event queue lower bound")
+	let cmdHi = EngineIoOptions{ commandQueueCap: 4096 }
+	t.Assert(cmdHi.Validate().IsOk(), "command queue upper bound")
+
+	AssertValidateRejects(t, EngineIoOptions{ path: "socket.io/" }, "option path:")
+	AssertValidateRejects(t, EngineIoOptions{ pingIntervalMs: 9 }, "option pingIntervalMs:")
+	AssertValidateRejects(t, EngineIoOptions{ pingTimeoutMs: 9 }, "option pingTimeoutMs:")
+	AssertValidateRejects(t, EngineIoOptions{ maxPayloadBytes: 1023 }, "option maxPayloadBytes:")
+	AssertValidateRejects(t, EngineIoOptions{ maxPayloadBytes: 67108865 }, "option maxPayloadBytes:")
+	AssertValidateRejects(t, EngineIoOptions{ pollingHoldMs: 9 }, "option pollingHoldMs:")
+	AssertValidateRejects(t, EngineIoOptions{ upgradeTimeoutMs: 9 }, "option upgradeTimeoutMs:")
+	AssertValidateRejects(t, EngineIoOptions{ maxHttpHeaderBytes: 255 }, "option maxHttpHeaderBytes:")
+	AssertValidateRejects(t, EngineIoOptions{ maxHttpHeaderBytes: 65537 }, "option maxHttpHeaderBytes:")
+	AssertValidateRejects(t, EngineIoOptions{ maxHttpBodyBytes: 1023 }, "option maxHttpBodyBytes:")
+	AssertValidateRejects(t, EngineIoOptions{ httpReadTimeoutMs: 9 }, "option httpReadTimeoutMs:")
+	AssertValidateRejects(t, EngineIoOptions{ maxSessions: 0 }, "option maxSessions:")
+	AssertValidateRejects(t, EngineIoOptions{ maxSessions: 65536 }, "option maxSessions:")
+	AssertValidateRejects(t, EngineIoOptions{ eventQueueCap: 15 }, "option eventQueueCap:")
+	AssertValidateRejects(t, EngineIoOptions{ eventQueueCap: 65537 }, "option eventQueueCap:")
+	AssertValidateRejects(t, EngineIoOptions{ commandQueueCap: 15 }, "option commandQueueCap:")
+	AssertValidateRejects(t, EngineIoOptions{ commandQueueCap: 4097 }, "option commandQueueCap:")
+	AssertValidateRejects(t, EngineIoOptions{ allowPolling: false; allowWebSocket: false }, "option allowPolling:")
+}
+
+fun AssertValidateRejects(t: ^testing.Test, opts: EngineIoOptions, prefix: String) {
+	match opts.Validate() {
+		.Ok(_) => t.Fail("expected validation error with prefix: " + prefix)
+		.Err(e) => {
+			t.Assert(e.kind == .InvalidConfig, "error kind must be InvalidConfig")
+			t.Assert(e.message.StartsWith(prefix), "message must start with " + prefix + ", got: " + e.message)
+		}
+	}
+}
+
+@Test
+fun TestSessionSidAndOpenPayload(t: ^testing.Test) {
+	let sid1 = OkStr(t, GenerateSid(), "sid1")
+	let sid2 = OkStr(t, GenerateSid(), "sid2")
+	t.Equal(sid1.Len(), 20)
+	t.Equal(sid2.Len(), 20)
+	t.Assert(sid1 != sid2, "two sids should differ")
+	t.Assert(!sid1.Contains("="), "sid must be unpadded")
+
+	let opts = EngineIoOptions.Default()
+	let up: List[String] = ["websocket"]
+	t.Equal(BuildOpenPayload(opts, "abc", up), "{\"sid\":\"abc\",\"upgrades\":[\"websocket\"],\"pingInterval\":25000,\"pingTimeout\":20000,\"maxPayload\":1000000}")
+	let emptyUp: List[String] = []
+	t.Equal(BuildOpenPayload(opts, "abc", emptyUp), "{\"sid\":\"abc\",\"upgrades\":[],\"pingInterval\":25000,\"pingTimeout\":20000,\"maxPayload\":1000000}")
+
+	let sPoll = EngineIoSession.New(1, "sid1", .Polling, 1234)
+	t.Assert(sPoll.state == .Polling, "polling session initial state")
+	t.Equal(sPoll.createdMs, 1234)
+	t.Equal(sPoll.lastPingMs, 0)
+	t.Equal(sPoll.awaitingPongSince, 0)
+	t.Equal(sPoll.outbox.Len(), 0)
+	let sWs = EngineIoSession.New(2, "sid2", .WebSocket, 55)
+	t.Assert(sWs.state == .WebSocket, "ws session initial state")
+}
+
+@Test
+fun TestSessionHeartbeatPureFakeClock(t: ^testing.Test) {
+	let opts = EngineIoOptions{ pingIntervalMs: 100; pingTimeoutMs: 300 }
+	var s = EngineIoSession.New(1, "sid", .Polling, 0)
+	t.Assert(!s.ShouldSendPing(opts, 0), "no ping at t=0")
+	t.Assert(!s.ShouldSendPing(opts, 99), "no ping before interval")
+	t.Assert(s.ShouldSendPing(opts, 100), "ping due at t=100")
+	t.Assert(!s.ShouldTimeout(opts, 100), "not waiting for pong yet")
+
+	s.MarkPingSent(100)
+	t.Equal(s.lastPingMs, 100)
+	t.Equal(s.awaitingPongSince, 100)
+	t.Assert(!s.ShouldSendPing(opts, 200), "no second ping while awaiting pong")
+	t.Assert(!s.ShouldTimeout(opts, 399), "no timeout before deadline")
+	t.Assert(s.ShouldTimeout(opts, 400), "timeout at deadline")
+
+	s.HandlePong()
+	t.Equal(s.awaitingPongSince, 0)
+	t.Assert(!s.ShouldTimeout(opts, 1000), "pong clears timeout")
+	t.Assert(s.ShouldSendPing(opts, 200), "next ping due after pong at interval")
+	// Non-waiting pong is ignored.
+	s.HandlePong()
+	t.Equal(s.awaitingPongSince, 0)
+
+	// Closed sessions never ping or time out.
+	var closed = EngineIoSession.New(2, "sid2", .WebSocket, 0)
+	closed.state = .Closed
+	closed.awaitingPongSince = 10
+	t.Assert(!closed.ShouldSendPing(opts, 500), "closed session no ping")
+	t.Assert(!closed.ShouldTimeout(opts, 500), "closed session no timeout")
+}
+
+// ============================================================================
+// E-4 HTTP wire helpers
+// ============================================================================
+
+@Test
+fun TestParseQueryBasic(t: ^testing.Test) {
+	let params = ParseQuery("EIO=4&transport=polling&sid=abc")
+	t.Equal(params.Len(), 3)
+	t.Equal(params[0].0, "EIO")
+	t.Equal(params[0].1, "4")
+	t.Equal(params[1].0, "transport")
+	t.Equal(params[1].1, "polling")
+	t.Equal(params[2].0, "sid")
+	t.Equal(params[2].1, "abc")
+	t.Equal(QueryGet(params, "sid"), "abc")
+	t.Equal(QueryGet(params, "EIO"), "4")
+	t.Equal(QueryGet(params, "missing"), "")
+
+	let dup = ParseQuery("a=1&a=2&flag&b=a=b")
+	t.Equal(dup.Len(), 4)
+	t.Equal(dup[0].1, "1")
+	t.Equal(dup[1].1, "2")
+	t.Equal(dup[2].0, "flag")
+	t.Equal(dup[2].1, "")
+	t.Equal(dup[3].0, "b")
+	t.Equal(dup[3].1, "a=b")
+}
+
+@Test
+fun TestParseQueryEmpty(t: ^testing.Test) {
+	let empty = ParseQuery("")
+	t.Equal(empty.Len(), 0)
+	t.Equal(QueryGet(empty, "EIO"), "")
+	let gaps = ParseQuery("&&a=1&&")
+	t.Equal(gaps.Len(), 1)
+	t.Equal(gaps[0].0, "a")
+	t.Equal(gaps[0].1, "1")
+}
+
+@Test
+fun TestSplitPathQuery(t: ^testing.Test) {
+	let a = SplitPathQuery("/socket.io/?EIO=4&transport=polling")
+	t.Equal(a.0, "/socket.io/")
+	t.Equal(a.1, "EIO=4&transport=polling")
+	let b = SplitPathQuery("/socket.io/")
+	t.Equal(b.0, "/socket.io/")
+	t.Equal(b.1, "")
+	let c = SplitPathQuery("/x?y?z")
+	t.Equal(c.0, "/x")
+	t.Equal(c.1, "y?z")
+}
+
+@Test
+fun TestErrorResponseJson(t: ^testing.Test) {
+	let r = ErrorResponse(0, "Transport unknown")
+	t.Equal(r.0, 400)
+	t.Equal(r.1, "Bad Request")
+	t.Equal(r.2, "application/json; charset=UTF-8")
+	let val = OkJson(t, json.Parse(r.3), "error json")
+	match val {
+		.Obj(m) => {
+			match m.Get("code") {
+				.Some(.Int(c)) => t.Equal(c, 0)
+				_ => t.Fail("missing integer code")
+			}
+			match m.Get("message") {
+				.Some(.Str(s)) => t.Equal(s, "Transport unknown")
+				_ => t.Fail("missing message string")
+			}
+		}
+		_ => t.Fail("error body must be JSON object")
+	}
+	t.Equal(ErrorMessage(0), "Transport unknown")
+	t.Equal(ErrorMessage(1), "Session ID unknown")
+	t.Equal(ErrorMessage(2), "Bad handshake method")
+	t.Equal(ErrorMessage(3), "Bad request")
+	t.Equal(ErrorMessage(4), "Forbidden")
+	t.Equal(ErrorMessage(5), "Unsupported protocol version")
+
+	let inj = ErrorResponse(3, "bad \"quote\"\\x")
+	match OkJson(t, json.Parse(inj.3), "escaped error json") {
+		.Obj(m) => {
+			match m.Get("message") {
+				.Some(.Str(s)) => t.Equal(s, "bad \"quote\"\\x")
+				_ => t.Fail("escaped message missing")
+			}
+		}
+		_ => t.Fail("escaped error body must parse")
+	}
+}
+
+fun LoopbackRead(raw: List[U8], maxHeader: I64, maxBody: I64, readTimeoutMs: I64, holdMs: I64) -> HttpHead ! EngineIoError {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => return .Err(EngineIoError.New(.Io, "listen failed: " + e.ToString()))
+	}
+	let port = listener.Port() as I64
+	let done = Channel[Bool].New(1)
+	_ = spawn {
+		let addr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), port as U16)
+		match net.TcpStream.Connect(addr) {
+			.Ok(c0) => {
+				var c = c0
+				if raw.Len() > 0 {
+					let slice = raw[0..raw.Len()]
+					match io.WriteAll[net.TcpStream](var c, slice) {
+						.Ok(_) => {}
+						.Err(_) => {}
+					}
+				}
+				if holdMs > 0 {
+					time.SleepMillis(holdMs)
+				}
+				c.Close()
+				_ = done.TrySend(true)
+			}
+			.Err(_) => {
+				_ = done.TrySend(false)
+			}
+		}
+	}
+	var server = match listener.Accept() {
+		.Ok(s) => s
+		.Err(e) => {
+			var ll = listener
+			ll.Close()
+			_ = done.RecvTimeoutMs(2000)
+			return .Err(EngineIoError.New(.Io, "accept failed: " + e.ToString()))
+		}
+	}
+	server.SetReadTimeout(time.Duration.FromMillis(readTimeoutMs))
+	let res = ReadHttpRequest(server, maxHeader, maxBody)
+	server.Close()
+	var ll = listener
+	ll.Close()
+	match done.RecvTimeoutMs(2000) {
+		.Ok(_) => {}
+		.Empty => {}
+		.Closed => {}
+	}
+	res
+}
+
+fun AsciiBytes(s: String) -> List[U8] {
+	let out: List[U8] = []
+	var i: I64 = 0
+	for i < s.Len() {
+		out.Push(s.ByteAt(i))
+		i += 1
+	}
+	out
+}
+
+@Test
+fun TestReadHttpRequestBasic(t: ^testing.Test) {
+	let raw = AsciiBytes("GET /socket.io/?EIO=4&transport=polling HTTP/1.1\r\nHost: example\r\nX-Test: abc\r\n\r\n")
+	let head = match LoopbackRead(raw, 8192, 1000000, 1000, 20) {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail("read request failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(head.req.method, "GET")
+	t.Equal(head.req.path, "/socket.io/?EIO=4&transport=polling")
+	t.Equal(head.req.body, "")
+	match head.req.Header("X-Test") {
+		.Some(v) => t.Equal(v, "abc")
+		.None => t.Fail("X-Test header missing")
+	}
+	match head.req.Header("host") {
+		.Some(v) => t.Equal(v, "example")
+		.None => t.Fail("Host header missing")
+	}
+	t.Equal(head.leftover.Len(), 0)
+}
+
+@Test
+fun TestReadHttpRequestPostBody(t: ^testing.Test) {
+	let raw = AsciiBytes("POST /socket.io/?EIO=4&transport=polling&sid=x HTTP/1.1\r\nHost: x\r\ncontent-length: 5\r\n\r\nhello")
+	let head = match LoopbackRead(raw, 8192, 1000000, 1000, 20) {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail("read request failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(head.req.method, "POST")
+	t.Equal(head.req.body, "hello")
+	t.Equal(head.leftover.Len(), 0)
+}
+
+@Test
+fun TestReadHttpRequestLeftover(t: ^testing.Test) {
+	let raw = AsciiBytes("POST /socket.io/?EIO=4&transport=polling&sid=x HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nhiXYZ")
+	let head = match LoopbackRead(raw, 8192, 1000000, 1000, 20) {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail("read request failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(head.req.body, "hi")
+	t.Equal(head.leftover.Len(), 3)
+	t.Equal(head.leftover[0], b'X')
+	t.Equal(head.leftover[1], b'Y')
+	t.Equal(head.leftover[2], b'Z')
+}
+
+@Test
+fun TestReadHttpRequestRejectsOversizeHeader(t: ^testing.Test) {
+	let big = "a".Repeat(400)
+	let raw = AsciiBytes("GET /socket.io/ HTTP/1.1\r\nHost: x\r\nX-Big: " + big + "\r\n\r\n")
+	match LoopbackRead(raw, 256, 1000000, 1000, 20) {
+		.Ok(_) => t.Fail("expected TooLarge for oversize header")
+		.Err(e) => {
+			t.Assert(e.kind == .TooLarge, "expected TooLarge")
+			t.Equal(e.message, "request headers too large")
+		}
+	}
+}
+
+@Test
+fun TestReadHttpRequestRejectsOversizeBody(t: ^testing.Test) {
+	let raw = AsciiBytes("POST /socket.io/ HTTP/1.1\r\nHost: x\r\nContent-Length: 2000\r\n\r\n")
+	match LoopbackRead(raw, 8192, 1024, 1000, 20) {
+		.Ok(_) => t.Fail("expected TooLarge for oversize body")
+		.Err(e) => {
+			t.Assert(e.kind == .TooLarge, "expected TooLarge")
+			t.Equal(e.message, "request body too large")
+		}
+	}
+	// Boundary: body at limit+1 rejected, at limit accepted.
+	let okBody = "x".Repeat(1024)
+	let okRaw = AsciiBytes("POST /socket.io/ HTTP/1.1\r\nHost: x\r\nContent-Length: 1024\r\n\r\n" + okBody)
+	match LoopbackRead(okRaw, 8192, 1024, 1000, 20) {
+		.Ok(h) => t.Equal(h.req.body.Len(), 1024)
+		.Err(e) => t.Fail("exact body limit should pass: " + e.message)
+	}
+	let overBody = "x".Repeat(1025)
+	let overRaw = AsciiBytes("POST /socket.io/ HTTP/1.1\r\nHost: x\r\nContent-Length: 1025\r\n\r\n" + overBody)
+	match LoopbackRead(overRaw, 8192, 1024, 1000, 20) {
+		.Ok(_) => t.Fail("body limit+1 must fail")
+		.Err(e) => t.Assert(e.kind == .TooLarge, "expected TooLarge at limit+1")
+	}
+}
+
+@Test
+fun TestReadHttpRequestRejectsBadContentLength(t: ^testing.Test) {
+	for bad in ["-1", "abc"] {
+		let raw = AsciiBytes("POST /socket.io/ HTTP/1.1\r\nHost: x\r\nContent-Length: " + bad + "\r\n\r\n")
+		match LoopbackRead(raw, 8192, 1000000, 1000, 20) {
+			.Ok(_) => t.Fail("expected BadRequest for Content-Length: " + bad)
+			.Err(e) => t.Assert(e.kind == .BadRequest, "expected BadRequest for " + bad)
+		}
+	}
+}
+
+@Test
+fun TestReadHttpRequestTimeout(t: ^testing.Test) {
+	let start = time.Instant.Now()
+	let empty: List[U8] = []
+	match LoopbackRead(empty, 8192, 1000000, 100, 400) {
+		.Ok(_) => t.Fail("expected Timeout")
+		.Err(e) => {
+			t.Assert(e.kind == .Timeout, "expected Timeout")
+			t.Equal(e.message, "request read timed out")
+		}
+	}
+	let elapsed = start.Elapsed().AsMillis()
+	t.Assert(elapsed <= 2000, "timeout must complete within 2s, took " + I64ToString(elapsed) + "ms")
+}
+
+@Test
+fun TestReadHttpRequestRejectsMalformedHeader(t: ^testing.Test) {
+	let raw = AsciiBytes("GET /socket.io/ HTTP/1.1\r\nHost x\r\n\r\n")
+	match LoopbackRead(raw, 8192, 1000000, 1000, 20) {
+		.Ok(_) => t.Fail("expected BadRequest for malformed header")
+		.Err(e) => t.Assert(e.kind == .BadRequest, "expected BadRequest")
+	}
+}

@@ -1,0 +1,382 @@
+//! Minimal HTTP/1.1 wire helpers for the Engine.IO server: request reader, response writer,
+//! query parsing, and Engine.IO error response construction.
+
+@file:When(BuildTarget.HAS_NET)
+
+import std.http
+import std.io
+import std.net
+import std.strings
+
+pub struct HttpHead {
+	pub req: http.Request
+	pub leftover: List[U8]
+}
+
+fun FindHeaderEnd(buf: List[U8]) -> I64 {
+	let n = buf.Len()
+	if n < 4 { return -1 }
+	var i: I64 = 0
+	for i <= n - 4 {
+		if buf[i] == b'\r' && buf[i + 1] == b'\n' && buf[i + 2] == b'\r' && buf[i + 3] == b'\n' {
+			return i
+		}
+		i += 1
+	}
+	-1
+}
+
+fun IsDigitByte(b: U8) -> Bool {
+	b >= b'0' && b <= b'9'
+}
+
+fun ParseContentLengthLenient(value: String) -> ?I64 {
+	let v = value.Trim()
+	let n = v.Len()
+	if n == 0 { return .None }
+	var acc: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		let b = v.ByteAt(i)
+		if !IsDigitByte(b) { return .None }
+		let digit = (b - b'0') as I64
+		if acc > (9223372036854775807 - digit) / 10 { return .None }
+		acc = acc * 10 + digit
+		i += 1
+	}
+	.Some(acc)
+}
+
+struct HeaderScan {
+	contentLength: I64
+	hasContentLength: Bool
+	hasTransferEncoding: Bool
+	valid: Bool
+}
+
+fun ScanHeaders(headBytes: Slice[U8], headerBlockEnd: I64) -> HeaderScan {
+	let bytes = headBytes
+	var pos: I64 = 0
+	var lineNo: I64 = 0
+	var cl: I64 = 0
+	var hasCL = false
+	var hasTE = false
+	var valid = true
+	for pos < headerBlockEnd {
+		var lineEnd = pos
+		for lineEnd < headerBlockEnd - 1 {
+			if bytes[lineEnd] == b'\r' && bytes[lineEnd + 1] == b'\n' { break }
+			lineEnd += 1
+		}
+		if lineEnd == pos { break }
+		let line = String.FromBytes(bytes[pos..lineEnd])
+		pos = lineEnd + 2
+		lineNo += 1
+		if lineNo == 1 { continue }
+		var colon: I64 = -1
+		var ci: I64 = 0
+		for ci < line.Len() {
+			if line.ByteAt(ci) == b':' {
+				colon = ci
+				break
+			}
+			ci += 1
+		}
+		if colon < 0 {
+			valid = false
+		} else {
+			let name = line.Slice(0, colon).Trim().ToAsciiLower()
+			let value = line.Slice(colon + 1, line.Len()).Trim()
+			if name == "content-length" {
+				let parsed = match ParseContentLengthLenient(value) {
+					.Some(v) => v
+					.None => {
+						valid = false
+						-1
+					}
+				}
+				if parsed < 0 {
+					valid = false
+				} else if hasCL && parsed != cl {
+					valid = false
+				} else {
+					hasCL = true
+					cl = parsed
+				}
+			} else if name == "transfer-encoding" {
+				hasTE = true
+			}
+		}
+	}
+	HeaderScan{
+		contentLength: cl
+		hasContentLength: hasCL
+		hasTransferEncoding: hasTE
+		valid: valid
+	}
+}
+
+/// Reads a complete HTTP/1.1 request (headers + `Content-Length` body) from `stream`.
+/// Chunked transfer encoding and `Expect: 100-continue` are not supported.
+pub fun ReadHttpRequest(stream0: net.TcpStream, maxHeaderBytes: I64, maxBodyBytes: I64) -> HttpHead ! EngineIoError {
+	var stream = stream0
+	let buf: List[U8] = []
+	var limit = maxHeaderBytes
+	if limit <= 0 {
+		limit = 8192
+	}
+	let bodyLimit = if maxBodyBytes <= 0 { 1000000 } else { maxBodyBytes }
+	var headIdx: I64 = -1
+	for {
+		headIdx = FindHeaderEnd(buf)
+		if headIdx >= 0 { break }
+		if buf.Len() > limit {
+			return .Err(EngineIoError.New(.TooLarge, "request headers too large"))
+		}
+		let got = match stream.Read(buf, 4096) {
+			.Ok(n) => n
+			.Err(e) => {
+				if e.kind == .TimedOut {
+					return .Err(EngineIoError.New(.Timeout, "request read timed out"))
+				}
+				return .Err(EngineIoError.New(.Io, "connection closed before request completed"))
+			}
+		}
+		if got == 0 {
+			return .Err(EngineIoError.New(.Io, "connection closed before request completed"))
+		}
+	}
+	let headerBlockEnd = headIdx + 4
+	if headerBlockEnd > limit {
+		return .Err(EngineIoError.New(.TooLarge, "request headers too large"))
+	}
+	let headerBytes = buf[0..headerBlockEnd]
+	let scan = ScanHeaders(headerBytes, headerBlockEnd)
+	if !scan.valid {
+		return .Err(EngineIoError.New(.BadRequest, "invalid Content-Length"))
+	}
+	if scan.hasTransferEncoding {
+		return .Err(EngineIoError.New(.BadRequest, "transfer encoding not supported"))
+	}
+	let bodyLen = if scan.hasContentLength { scan.contentLength } else { 0 }
+	if bodyLen > bodyLimit {
+		return .Err(EngineIoError.New(.TooLarge, "request body too large"))
+	}
+	let bodyEnd = headerBlockEnd + bodyLen
+	for buf.Len() < bodyEnd {
+		let got = match stream.Read(buf, 4096) {
+			.Ok(n) => n
+			.Err(e) => {
+				if e.kind == .TimedOut {
+					return .Err(EngineIoError.New(.Timeout, "request read timed out"))
+				}
+				return .Err(EngineIoError.New(.Io, "connection closed before request completed"))
+			}
+		}
+		if got == 0 {
+			return .Err(EngineIoError.New(.Io, "connection closed before request completed"))
+		}
+	}
+	let rawRequest = String.FromBytes(buf[0..bodyEnd])
+	let req = match http.ParseRequest(rawRequest) {
+		.Ok(r) => r
+		.Err(_) => return .Err(EngineIoError.New(.BadRequest, "malformed http request"))
+	}
+	let leftover: List[U8] = []
+	let total = buf.Len()
+	if total > bodyEnd {
+		leftover.Reserve(total - bodyEnd)
+		leftover.AppendSlice(buf[bodyEnd..total])
+	}
+	.Ok(HttpHead{ req: req; leftover: leftover })
+}
+
+fun SendAll(stream0: net.TcpStream, data: Slice[U8]) -> Unit ! EngineIoError {
+	var stream = stream0
+	let total = data.Len()
+	var offset: I64 = 0
+	for offset < total {
+		let remain = total - offset
+		let chunk = if remain > 65536 { 65536 } else { remain }
+		let part = data[offset..offset + chunk]
+		let sent = match stream.Write(part) {
+			.Ok(n) => n
+			.Err(e) => return .Err(EngineIoError.New(.Io, e.ToString()))
+		}
+		if sent <= 0 { return .Err(EngineIoError.New(.Io, "short write")) }
+		offset += sent
+	}
+	.Ok(.())
+}
+
+/// Writes a complete HTTP/1.1 response (`Content-Length`, `Connection: close`, optional CORS headers)
+/// and closes `stream`.
+pub fun WriteHttpResponse(stream0: net.TcpStream, status: I64, statusText: String, contentType: String, extraHeaders: List[struct(String, String)], body: String) -> Unit ! EngineIoError {
+	let wire = BuildHttpResponse(status, statusText, contentType, extraHeaders, body)
+	let bytes = wire.Bytes()
+	let res = SendAll(stream0, bytes)
+	var st = stream0
+	st.Close()
+	res
+}
+
+fun BuildHttpResponse(status: I64, statusText: String, contentType: String, extraHeaders: List[struct(String, String)], body: String) -> String {
+	let sb = StringBuilder.WithCapacity(128 + body.Len())
+	sb.Append("HTTP/1.1 ")
+	sb.AppendI64(status)
+	sb.Append(" ")
+	sb.Append(statusText)
+	sb.Append("\r\n")
+	if contentType != "" {
+		sb.Append("Content-Type: ")
+		sb.Append(contentType)
+		sb.Append("\r\n")
+	}
+	sb.Append("Content-Length: ")
+	sb.AppendI64(body.Len())
+	sb.Append("\r\nConnection: close\r\n")
+	var i: I64 = 0
+	for i < extraHeaders.Len() {
+		let h = extraHeaders[i]
+		sb.Append(h.0)
+		sb.Append(": ")
+		sb.Append(h.1)
+		sb.Append("\r\n")
+		i += 1
+	}
+	sb.Append("\r\n")
+	if status != 204 && status != 304 && !(status >= 100 && status < 200) {
+		sb.Append(body)
+	}
+	sb.Build()
+}
+
+/// Parses a URL query string into ordered key/value pairs without percent-decoding.
+pub fun ParseQuery(query: String) -> List[struct(String, String)] {
+	let out: List[struct(String, String)] = []
+	if query.Len() == 0 { return out }
+	let bytes = query.Bytes()
+	let n = bytes.Len()
+	var start: I64 = 0
+	var i: I64 = 0
+	for i <= n {
+		let atEnd = i == n
+		let isSep = if atEnd { true } else { bytes[i] == b'&' }
+		if isSep {
+			if i > start {
+				var eq: I64 = -1
+				var k: I64 = start
+				for k < i {
+					if bytes[k] == b'=' {
+						eq = k
+						break
+					}
+					k += 1
+				}
+				if eq >= 0 {
+					let key = String.FromBytes(bytes[start..eq])
+					let val = String.FromBytes(bytes[eq + 1..i])
+					out.Push(.(key, val))
+				} else {
+					let key = String.FromBytes(bytes[start..i])
+					out.Push(.(key, ""))
+				}
+			}
+			start = i + 1
+		}
+		i += 1
+	}
+	out
+}
+
+/// Returns the first value for `key` in `params`, or `""` when absent.
+pub fun QueryGet(params: List[struct(String, String)], key: String) -> String {
+	var i: I64 = 0
+	for i < params.Len() {
+		if params[i].0 == key { return params[i].1 }
+		i += 1
+	}
+	""
+}
+
+/// Splits a request path into `(path, query)` at the first `'?'`.
+pub fun SplitPathQuery(path: String) -> struct(String, String) {
+	let bytes = path.Bytes()
+	let n = bytes.Len()
+	var q: I64 = -1
+	var i: I64 = 0
+	for i < n {
+		if bytes[i] == b'?' {
+			q = i
+			break
+		}
+		i += 1
+	}
+	if q < 0 { return .(path, "") }
+	let p = String.FromBytes(bytes[0..q])
+	let query = String.FromBytes(bytes[q + 1..n])
+	.(p, query)
+}
+
+/// Returns the official Engine.IO error message for numeric protocol error code `code`.
+pub fun ErrorMessage(code: I64) -> String {
+	match code {
+		0 => "Transport unknown"
+		1 => "Session ID unknown"
+		2 => "Bad handshake method"
+		3 => "Bad request"
+		4 => "Forbidden"
+		5 => "Unsupported protocol version"
+		_ => "Bad request"
+	}
+}
+
+fun JsonEscape(s: String) -> String {
+	let sb = StringBuilder.WithCapacity(s.Len() + 8)
+	var i: I64 = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b == b'"' {
+			sb.Append("\\\"")
+		} else if b == b'\\' {
+			sb.Append("\\\\")
+		} else if b == b'\n' {
+			sb.Append("\\n")
+		} else if b == b'\r' {
+			sb.Append("\\r")
+		} else if b == b'\t' {
+			sb.Append("\\t")
+		} else if b < 0x20u8 {
+			sb.Append("\\u00")
+			let hi = b >> 4 & 0x0Fu8
+			let lo = b & 0x0Fu8
+			sb.Append(HexDigit(hi))
+			sb.Append(HexDigit(lo))
+		} else {
+			sb.Append(s.Slice(i, i + 1))
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+fun HexDigit(v: U8) -> String {
+	let hex = "0123456789abcdef"
+	let idx = v as I64
+	hex.Slice(idx, idx + 1)
+}
+
+/// Builds the Engine.IO HTTP error response tuple: `(status, statusText, contentType, body)`.
+pub fun ErrorResponse(code: I64, message: String) -> struct(I64, String, String, String) {
+	let body = "{\"code\":" + I64ToString(code) + ",\"message\":\"" + JsonEscape(message) + "\"}"
+	.(400, "Bad Request", "application/json; charset=UTF-8", body)
+}
+
+/// Builds the `extraHeaders` list for CORS when `corsAllowOrigin` is configured.
+pub fun CorsHeaders(opts: EngineIoOptions) -> List[struct(String, String)] {
+	let out: List[struct(String, String)] = []
+	if opts.corsAllowOrigin != "" {
+		out.Push(.("Access-Control-Allow-Origin", opts.corsAllowOrigin))
+	}
+	out
+}

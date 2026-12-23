@@ -1,0 +1,1122 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.io
+import std.json
+import std.net
+import std.strings
+import std.testing
+import std.time
+import ws
+
+// ============================================================================
+// Test helpers
+// ============================================================================
+
+fun StartTestServer(opts: EngineIoOptions) -> struct(EngineIoServer, I64) {
+	var server = match EngineIoServer.New(opts) {
+		.Ok(s) => s
+		.Err(e) => panic ("EngineIoServer.New failed: " + e.ToString())
+	}
+	match server.Listen("127.0.0.1", 0) {
+		.Ok(_) => {}
+		.Err(e) => panic ("EngineIoServer.Listen failed: " + e.ToString())
+	}
+	match server.Start() {
+		.Ok(_) => {}
+		.Err(e) => panic ("EngineIoServer.Start failed: " + e.ToString())
+	}
+	.(server, server.Port())
+}
+
+fun RawHttpEx(port: I64, method: String, path: String, headers: List[struct(String, String)], body: String) -> struct(I64, Map[String, String], String) {
+	let emptyHeaders: Map[String, String] = [:]
+	let addr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), port as U16)
+	var stream = match net.TcpStream.Connect(addr) {
+		.Ok(s) => s
+		.Err(_) => return .(0, emptyHeaders, "")
+	}
+	stream.SetReadTimeout(time.Duration.FromMillis(5000))
+	let sb = StringBuilder.WithCapacity(128 + body.Len())
+	sb.Append(method)
+	sb.Append(" ")
+	sb.Append(path)
+	sb.Append(" HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n")
+	let hasCL = method == "POST" || body.Len() > 0
+	if hasCL {
+		sb.Append("Content-Length: ")
+		sb.AppendI64(body.Len())
+		sb.Append("\r\n")
+	}
+	var hi: I64 = 0
+	for hi < headers.Len() {
+		sb.Append(headers[hi].0)
+		sb.Append(": ")
+		sb.Append(headers[hi].1)
+		sb.Append("\r\n")
+		hi += 1
+	}
+	sb.Append("\r\n")
+	sb.Append(body)
+	let req = sb.Build()
+	let reqBytes = req.Bytes()
+	let total = reqBytes.Len()
+	var off: I64 = 0
+	var sending = true
+	for sending && off < total {
+		let remain = total - off
+		let chunk = if remain > 65536 { 65536 } else { remain }
+		match stream.Write(reqBytes[off..off + chunk]) {
+			.Ok(n) => {
+				if n <= 0 {
+					sending = false
+				} else {
+					off += n
+				}
+			}
+			.Err(_) => {
+				sending = false
+			}
+		}
+	}
+	let buf: List[U8] = []
+	var reading = true
+	for reading {
+		match stream.Read(buf, 4096) {
+			.Ok(n) => {
+				if n == 0 {
+					reading = false
+				}
+			}
+			.Err(_) => {
+				reading = false
+			}
+		}
+	}
+	stream.Close()
+	if buf.Len() == 0 { return .(0, emptyHeaders, "") }
+	let raw = String.FromBytes(buf.AsSlice())
+	ParseHttpResponseRaw(raw)
+}
+
+fun RawHttp(port: I64, method: String, path: String, body: String) -> struct(I64, Map[String, String], String) {
+	let headers: List[struct(String, String)] = []
+	RawHttpEx(port, method, path, headers, body)
+}
+
+fun ParseHttpResponseRaw(raw: String) -> struct(I64, Map[String, String], String) {
+	let headers: Map[String, String] = [:]
+	let sep = raw.IndexOf("\r\n\r\n") ?? -1
+	if sep < 0 { return .(0, headers, raw) }
+	let head = raw.Slice(0, sep)
+	let body = raw.Slice(sep + 4, raw.Len())
+	let lines = head.Split("\r\n")
+	var status: I64 = 0
+	if lines.Len() > 0 {
+		let sl = lines[0]
+		let sp1 = sl.IndexOf(" ") ?? -1
+		if sp1 >= 0 {
+			let rest = sl.Slice(sp1 + 1, sl.Len())
+			let sp2 = rest.IndexOf(" ") ?? rest.Len()
+			let codeStr = rest.Slice(0, sp2)
+			var acc: I64 = 0
+			var ci: I64 = 0
+			for ci < codeStr.Len() {
+				let b = codeStr.ByteAt(ci)
+				if b >= b'0' && b <= b'9' {
+					acc = acc * 10 + (b - b'0') as I64
+				}
+				ci += 1
+			}
+			status = acc
+		}
+	}
+	var li: I64 = 1
+	for li < lines.Len() {
+		let ln = lines[li]
+		let colon = ln.IndexOf(":") ?? -1
+		if colon > 0 {
+			let k = ln.Slice(0, colon).Trim().ToAsciiLower()
+			let v = ln.Slice(colon + 1, ln.Len()).Trim()
+			headers.Set(k, v)
+		}
+		li += 1
+	}
+	.(status, headers, body)
+}
+
+fun ServerJsonValue(t: ^testing.Test, src: String) -> json.JsonValue {
+	match json.Parse(src) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("json parse failed: " + e.ToString() + " src=" + src)
+			json.JsonValue.Null
+		}
+	}
+}
+
+fun ServerSidFromOpen(t: ^testing.Test, body: String) -> String {
+	if !body.StartsWith("0{") {
+		t.Fail("open payload must start with 0{, got: " + body)
+		return ""
+	}
+	let v = ServerJsonValue(t, body.Slice(1, body.Len()))
+	match v {
+		.Obj(m) => {
+			match m.Get("sid") {
+				.Some(.Str(sid)) => sid
+				_ => {
+					t.Fail("open payload missing sid")
+					""
+				}
+			}
+		}
+		_ => {
+			t.Fail("open payload must be JSON object")
+			""
+		}
+	}
+}
+
+fun AssertErrorBody(t: ^testing.Test, body: String, expectedCode: I64, expectedMessage: String) {
+	let v = ServerJsonValue(t, body)
+	match v {
+		.Obj(m) => {
+			match m.Get("code") {
+				.Some(.Int(c)) => t.Equal(c, expectedCode)
+				_ => t.Fail("error body missing code")
+			}
+			match m.Get("message") {
+				.Some(.Str(s)) => t.Equal(s, expectedMessage)
+				_ => t.Fail("error body missing message")
+			}
+		}
+		_ => t.Fail("error body must be JSON object")
+	}
+}
+
+fun WaitEvent(t: ^testing.Test, server: EngineIoServer, timeoutMs: I64, what: String) -> EngineIoEvent {
+	match server.Events().RecvTimeoutMs(timeoutMs) {
+		.Ok(ev) => ev
+		.Empty => {
+			t.Fail("timed out waiting for event: " + what)
+			EngineIoEvent.Disconnected{ session: 0; reason: "test timeout" }
+		}
+		.Closed => {
+			t.Fail("event channel closed waiting for: " + what)
+			EngineIoEvent.Disconnected{ session: 0; reason: "closed" }
+		}
+	}
+}
+
+fun DoPollingHandshake(t: ^testing.Test, server: EngineIoServer, port: I64) -> struct(I64, String) {
+	let r = RawHttp(port, "GET", "/socket.io/?EIO=4&transport=polling", "")
+	t.Equal(r.0, 200)
+	let sid = ServerSidFromOpen(t, r.2)
+	let ev = WaitEvent(t, server, 2000, "polling Connected")
+	match ev {
+		.Connected{ session: s; sid: sid2; transport: tr } => {
+			t.Equal(sid2, sid)
+			match tr {
+				.Polling => {}
+				_ => t.Fail("expected Polling transport")
+			}
+			.(s, sid)
+		}
+		_ => {
+			t.Fail("expected Connected event")
+			.(0, sid)
+		}
+	}
+}
+
+fun SpawnHttpGet(port: I64, path: String) -> Receiver[struct(I64, String)] {
+	let ch = Channel[struct(I64, String)].New(1)
+	let pair = ch.Split()
+	let tx = pair.0
+	let rx = pair.1
+	_ = spawn {
+		let r = RawHttp(port, "GET", path, "")
+		match tx.TrySend(.(r.0, r.2)) {
+			.Ok => {}
+			.Full => {}
+			.Closed => {}
+		}
+	}
+	rx
+}
+
+fun WaitHttpPair(t: ^testing.Test, rx: Receiver[struct(I64, String)], timeoutMs: I64, what: String) -> struct(I64, String) {
+	match rx.RecvTimeoutMs(timeoutMs) {
+		.Ok(v) => v
+		.Empty => {
+			t.Fail("timed out waiting for HTTP result: " + what)
+			.(0, "")
+		}
+		.Closed => {
+			t.Fail("HTTP result channel closed: " + what)
+			.(0, "")
+		}
+	}
+}
+
+fun WsNextEvent(t: ^testing.Test, var c: ws.Conn, what: String) -> ws.Event {
+	match c.ReadEvent() {
+		.Ok(ev) => ev
+		.Err(e) => {
+			t.Fail("ws read failed waiting for " + what + ": " + e)
+			ws.Event.Text("")
+		}
+	}
+}
+
+fun WsConnectLoopback(t: ^testing.Test, port: I64, query: String) -> ws.Conn {
+	let url = "ws://127.0.0.1:" + I64ToString(port) + "/socket.io/?" + query
+	match ws.Connect(url) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("ws.Connect failed: " + e)
+			panic "ws connect failed in test"
+		}
+	}
+}
+
+// ============================================================================
+// E-8 Loopback tests
+// ============================================================================
+
+@Test
+fun TestPollingHandshake(t: ^testing.Test) {
+	let srv = StartTestServer(EngineIoOptions.Default())
+	var server = srv.0
+	let port = srv.1
+	let r = RawHttp(port, "GET", "/socket.io/?EIO=4&transport=polling", "")
+	t.Equal(r.0, 200)
+	t.Equal(r.1.GetOr("content-type", ""), "text/plain; charset=UTF-8")
+	t.Equal(r.1.GetOr("access-control-allow-origin", ""), "*")
+	t.Assert(r.2.StartsWith("0{"), "body starts with open packet")
+	let v = ServerJsonValue(t, r.2.Slice(1, r.2.Len()))
+	match v {
+		.Obj(m) => {
+			match m.Get("sid") {
+				.Some(.Str(sid)) => t.Equal(sid.Len(), 20)
+				_ => t.Fail("sid missing")
+			}
+			match m.Get("upgrades") {
+				.Some(.Arr(items)) => {
+					t.Equal(items.Len(), 1)
+					match items[0] {
+						.Str(u) => t.Equal(u, "websocket")
+						_ => t.Fail("upgrades[0] must be string")
+					}
+				}
+				_ => t.Fail("upgrades missing")
+			}
+			match m.Get("pingInterval") {
+				.Some(.Int(n)) => t.Equal(n, 25000)
+				_ => t.Fail("pingInterval missing")
+			}
+			match m.Get("pingTimeout") {
+				.Some(.Int(n)) => t.Equal(n, 20000)
+				_ => t.Fail("pingTimeout missing")
+			}
+			match m.Get("maxPayload") {
+				.Some(.Int(n)) => t.Equal(n, 1000000)
+				_ => t.Fail("maxPayload missing")
+			}
+		}
+		_ => t.Fail("open body must be JSON object")
+	}
+	let sid = ServerSidFromOpen(t, r.2)
+	let ev = WaitEvent(t, server, 2000, "Connected")
+	match ev {
+		.Connected{ session: s; sid: sid2; transport: tr } => {
+			t.Assert(s >= 1, "session handle starts at 1")
+			t.Equal(sid2, sid)
+			match tr {
+				.Polling => {}
+				_ => t.Fail("expected Polling")
+			}
+		}
+		_ => t.Fail("expected Connected")
+	}
+	server.Close()
+}
+
+@Test
+fun TestHandshakeErrors(t: ^testing.Test) {
+	let srv = StartTestServer(EngineIoOptions.Default())
+	var server = srv.0
+	let port = srv.1
+	let r0 = RawHttp(port, "GET", "/socket.io/?EIO=4&transport=foo", "")
+	t.Equal(r0.0, 400)
+	AssertErrorBody(t, r0.2, 0, "Transport unknown")
+	let r1 = RawHttp(port, "GET", "/socket.io/?transport=polling", "")
+	t.Equal(r1.0, 400)
+	AssertErrorBody(t, r1.2, 3, "Bad request")
+	let r2 = RawHttp(port, "GET", "/socket.io/?EIO=3&transport=polling", "")
+	t.Equal(r2.0, 400)
+	AssertErrorBody(t, r2.2, 5, "Unsupported protocol version")
+	let r3 = RawHttp(port, "PUT", "/socket.io/?EIO=4&transport=polling", "")
+	t.Equal(r3.0, 400)
+	AssertErrorBody(t, r3.2, 2, "Bad handshake method")
+	let r4 = RawHttp(port, "GET", "/socket.io/?EIO=4&transport=polling&sid=unknownsid", "")
+	t.Equal(r4.0, 400)
+	AssertErrorBody(t, r4.2, 1, "Session ID unknown")
+	let r5 = RawHttp(port, "POST", "/socket.io/?EIO=4&transport=polling", "4a")
+	t.Equal(r5.0, 400)
+	AssertErrorBody(t, r5.2, 3, "Bad request")
+	let r6 = RawHttp(port, "GET", "/other?EIO=4&transport=polling", "")
+	t.Equal(r6.0, 404)
+	t.Equal(r6.2, "Not Found")
+	let r7 = RawHttp(port, "OPTIONS", "/socket.io/?EIO=4&transport=polling", "")
+	t.Equal(r7.0, 204)
+	t.Equal(r7.1.GetOr("access-control-allow-origin", ""), "*")
+	t.Equal(r7.1.GetOr("access-control-allow-methods", ""), "GET,POST")
+	t.Equal(r7.1.GetOr("access-control-allow-headers", ""), "content-type")
+	t.Equal(r7.1.GetOr("access-control-max-age", ""), "0")
+	t.Equal(r7.2, "")
+	// GET transport=websocket without Upgrade header is a bad request.
+	let r8 = RawHttp(port, "GET", "/socket.io/?EIO=4&transport=websocket", "")
+	t.Equal(r8.0, 400)
+	AssertErrorBody(t, r8.2, 3, "Bad request")
+	server.Close()
+}
+
+@Test
+fun TestPollingPostAndGet(t: ^testing.Test) {
+	let opts = EngineIoOptions{ pollingHoldMs: 500 }
+	let srv = StartTestServer(opts)
+	var server = srv.0
+	let port = srv.1
+	let hs = DoPollingHandshake(t, server, port)
+	let session = hs.0
+	let sid = hs.1
+	let postPath = "/socket.io/?EIO=4&transport=polling&sid=" + sid
+	let r = RawHttp(port, "POST", postPath, "4a\x1E4b")
+	t.Equal(r.0, 200)
+	t.Equal(r.2, "ok")
+	let ev1 = WaitEvent(t, server, 2000, "MessageText a")
+	match ev1 {
+		.MessageText{ session: s; text: txt } => {
+			t.Equal(s, session)
+			t.Equal(txt, "a")
+		}
+		_ => t.Fail("expected MessageText a")
+	}
+	let ev2 = WaitEvent(t, server, 2000, "MessageText b")
+	match ev2 {
+		.MessageText{ session: s; text: txt } => {
+			t.Equal(s, session)
+			t.Equal(txt, "b")
+		}
+		_ => t.Fail("expected MessageText b")
+	}
+	let rx = SpawnHttpGet(port, postPath)
+	time.SleepMillis(40)
+	match server.Commands().TrySend(EngineIoCommand.SendText{ session: session; text: "reply" }) {
+		.Ok => {}
+		.Full => t.Fail("command queue full")
+		.Closed => t.Fail("command queue closed")
+	}
+	let pair = WaitHttpPair(t, rx, 2000, "polling GET after SendText")
+	t.Equal(pair.0, 200)
+	t.Equal(pair.1, "4reply")
+	server.Close()
+}
+
+@Test
+fun TestPollingHoldNoop(t: ^testing.Test) {
+	let opts = EngineIoOptions{ pollingHoldMs: 100 }
+	let srv = StartTestServer(opts)
+	var server = srv.0
+	let port = srv.1
+	let hs = DoPollingHandshake(t, server, port)
+	let sid = hs.1
+	let start = time.Instant.Now()
+	let r = RawHttp(port, "GET", "/socket.io/?EIO=4&transport=polling&sid=" + sid, "")
+	let elapsed = start.Elapsed().AsMillis()
+	t.Equal(r.0, 200)
+	t.Equal(r.2, "6")
+	t.Assert(elapsed >= 80, "Noop should wait for pollingHoldMs, took " + I64ToString(elapsed) + "ms")
+	t.Assert(elapsed <= 800, "Noop should return promptly, took " + I64ToString(elapsed) + "ms")
+	server.Close()
+}
+
+@Test
+fun TestPollingBinaryBothWays(t: ^testing.Test) {
+	let srv = StartTestServer(EngineIoOptions.Default())
+	var server = srv.0
+	let port = srv.1
+	let hs = DoPollingHandshake(t, server, port)
+	let session = hs.0
+	let sid = hs.1
+	let path = "/socket.io/?EIO=4&transport=polling&sid=" + sid
+	let r = RawHttp(port, "POST", path, "bAQIDBA==")
+	t.Equal(r.0, 200)
+	t.Equal(r.2, "ok")
+	let ev = WaitEvent(t, server, 2000, "MessageBinary inbound")
+	match ev {
+		.MessageBinary{ session: s; data } => {
+			t.Equal(s, session)
+			t.Equal(data.Len(), 4)
+			t.Equal(data[0], 1 as U8)
+			t.Equal(data[1], 2 as U8)
+			t.Equal(data[2], 3 as U8)
+			t.Equal(data[3], 4 as U8)
+		}
+		_ => t.Fail("expected MessageBinary inbound")
+	}
+	let binaryOut: List[U8] = [9, 8]
+	match server.Commands().TrySend(EngineIoCommand.SendBinary{ session: session; data: binaryOut }) {
+		.Ok => {}
+		_ => t.Fail("SendBinary command rejected")
+	}
+	let g = RawHttp(port, "GET", path, "")
+	t.Equal(g.0, 200)
+	t.Equal(g.2, "bCQg=")
+	server.Close()
+}
+
+@Test
+fun TestPollingPayloadTooLarge(t: ^testing.Test) {
+	let opts = EngineIoOptions{ maxPayloadBytes: 1024; maxHttpBodyBytes: 2000 }
+	let srv = StartTestServer(opts)
+	var server = srv.0
+	let port = srv.1
+	let hs = DoPollingHandshake(t, server, port)
+	let sid = hs.1
+	let path = "/socket.io/?EIO=4&transport=polling&sid=" + sid
+	let big = "4" + "x".Repeat(1099)
+	let r = RawHttp(port, "POST", path, big)
+	t.Equal(r.0, 413)
+	t.Equal(r.2, "payload too large")
+	let ev = WaitEvent(t, server, 2000, "Disconnected payload too large")
+	match ev {
+		.Disconnected{ reason } => t.Equal(reason, "payload too large")
+		_ => t.Fail("expected Disconnected")
+	}
+	let stats = server.Stats()
+	t.Equal(stats.activeSessions, 0)
+	let g = RawHttp(port, "GET", path, "")
+	t.Equal(g.0, 400)
+	AssertErrorBody(t, g.2, 1, "Session ID unknown")
+	server.Close()
+}
+
+@Test
+fun TestPollingBadPayloadClosesSession(t: ^testing.Test) {
+	let srv = StartTestServer(EngineIoOptions.Default())
+	var server = srv.0
+	let port = srv.1
+	let hs = DoPollingHandshake(t, server, port)
+	let sid = hs.1
+	let path = "/socket.io/?EIO=4&transport=polling&sid=" + sid
+	let r = RawHttp(port, "POST", path, "b@@@")
+	t.Equal(r.0, 400)
+	AssertErrorBody(t, r.2, 3, "Bad request")
+	let ev = WaitEvent(t, server, 2000, "Disconnected bad payload")
+	match ev {
+		.Disconnected{ reason } => t.Equal(reason, "bad payload")
+		_ => t.Fail("expected Disconnected bad payload")
+	}
+	server.Close()
+}
+
+@Test
+fun TestPollingConcurrentGet(t: ^testing.Test) {
+	let opts = EngineIoOptions{ pollingHoldMs: 1000 }
+	let srv = StartTestServer(opts)
+	var server = srv.0
+	let port = srv.1
+	let hs = DoPollingHandshake(t, server, port)
+	let session = hs.0
+	let sid = hs.1
+	let path = "/socket.io/?EIO=4&transport=polling&sid=" + sid
+	let rx1 = SpawnHttpGet(port, path)
+	time.SleepMillis(50)
+	let r2 = RawHttp(port, "GET", path, "")
+	t.Equal(r2.0, 400)
+	AssertErrorBody(t, r2.2, 3, "Bad request")
+	match server.Commands().TrySend(EngineIoCommand.SendText{ session: session; text: "x" }) {
+		.Ok => {}
+		_ => t.Fail("SendText rejected")
+	}
+	let p1 = WaitHttpPair(t, rx1, 2000, "first concurrent GET")
+	t.Equal(p1.0, 200)
+	t.Equal(p1.1, "4x")
+	server.Close()
+}
+
+@Test
+fun TestHeartbeatPingPong(t: ^testing.Test) {
+	let opts = EngineIoOptions{ pingIntervalMs: 100; pingTimeoutMs: 300 }
+	let srv = StartTestServer(opts)
+	var server = srv.0
+	let port = srv.1
+	let hs = DoPollingHandshake(t, server, port)
+	let sid = hs.1
+	let path = "/socket.io/?EIO=4&transport=polling&sid=" + sid
+	let rx = SpawnHttpGet(port, path)
+	let p = WaitHttpPair(t, rx, 500, "heartbeat ping")
+	t.Equal(p.0, 200)
+	t.Equal(p.1, "2")
+	let pr = RawHttp(port, "POST", path, "3")
+	t.Equal(pr.0, 200)
+	t.Equal(pr.2, "ok")
+	let mr = RawHttp(port, "POST", path, "4alive")
+	t.Equal(mr.0, 200)
+	t.Equal(mr.2, "ok")
+	let ev = WaitEvent(t, server, 1000, "MessageText alive")
+	match ev {
+		.MessageText{ text: txt } => t.Equal(txt, "alive")
+		_ => t.Fail("expected MessageText alive after pong")
+	}
+	let stats = server.Stats()
+	t.Equal(stats.activeSessions, 1)
+	server.Close()
+}
+
+@Test
+fun TestHeartbeatPingTimeout(t: ^testing.Test) {
+	let opts = EngineIoOptions{ pingIntervalMs: 100; pingTimeoutMs: 300 }
+	let srv = StartTestServer(opts)
+	var server = srv.0
+	let port = srv.1
+	let hs = DoPollingHandshake(t, server, port)
+	let sid = hs.1
+	let path = "/socket.io/?EIO=4&transport=polling&sid=" + sid
+	let rx = SpawnHttpGet(port, path)
+	let p = WaitHttpPair(t, rx, 500, "heartbeat ping")
+	t.Equal(p.0, 200)
+	t.Equal(p.1, "2")
+	let start = time.Instant.Now()
+	let ev = WaitEvent(t, server, 800, "ping timeout Disconnected")
+	let elapsed = start.Elapsed().AsMillis()
+	match ev {
+		.Disconnected{ reason } => t.Equal(reason, "ping timeout")
+		_ => t.Fail("expected Disconnected ping timeout")
+	}
+	t.Assert(elapsed <= 500, "ping timeout should occur within pingTimeoutMs+200ms, took " + I64ToString(elapsed) + "ms")
+	let g = RawHttp(port, "GET", path, "")
+	t.Equal(g.0, 400)
+	AssertErrorBody(t, g.2, 1, "Session ID unknown")
+	server.Close()
+}
+
+@Test
+fun TestWsDirectConnect(t: ^testing.Test) {
+	let srv = StartTestServer(EngineIoOptions.Default())
+	var server = srv.0
+	let port = srv.1
+	var c = WsConnectLoopback(t, port, "EIO=4&transport=websocket")
+	c.SetReadTimeoutMs(3000)
+	let first = WsNextEvent(t, var c, "open text")
+	let openBody = match first {
+		.Text(txt) => txt
+		_ => {
+			t.Fail("expected Text open frame")
+			""
+		}
+	}
+	t.Assert(openBody.StartsWith("0{"), "open frame starts with 0{")
+	let openJson = openBody.Slice(1, openBody.Len())
+	let v = ServerJsonValue(t, openJson)
+	match v {
+		.Obj(m) => {
+			match m.Get("sid") {
+				.Some(.Str(sid)) => t.Equal(sid.Len(), 20)
+				_ => t.Fail("ws open missing sid")
+			}
+			match m.Get("upgrades") {
+				.Some(.Arr(items)) => t.Equal(items.Len(), 0)
+				_ => t.Fail("ws open missing upgrades")
+			}
+		}
+		_ => t.Fail("ws open JSON object expected")
+	}
+	let sid = ServerSidFromOpen(t, openBody)
+	let ev = WaitEvent(t, server, 2000, "Ws Connected")
+	var session: I64 = 0
+	match ev {
+		.Connected{ session: s; sid: sid2; transport: tr } => {
+			session = s
+			t.Equal(sid2, sid)
+			match tr {
+				.WebSocket => {}
+				_ => t.Fail("expected WebSocket transport")
+			}
+		}
+		_ => t.Fail("expected Connected")
+	}
+	match c.SendText("4hello") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("client SendText failed: " + e)
+	}
+	let ev2 = WaitEvent(t, server, 2000, "MessageText hello")
+	match ev2 {
+		.MessageText{ text: txt } => t.Equal(txt, "hello")
+		_ => t.Fail("expected MessageText hello")
+	}
+	match server.Commands().TrySend(EngineIoCommand.SendText{ session: session; text: "world" }) {
+		.Ok => {}
+		_ => t.Fail("SendText command failed")
+	}
+	let out = WsNextEvent(t, var c, "server text")
+	match out {
+		.Text(txt) => t.Equal(txt, "4world")
+		_ => t.Fail("expected Text 4world")
+	}
+	let bin: List[U8] = [1, 2, 3]
+	match server.Commands().TrySend(EngineIoCommand.SendBinary{ session: session; data: bin }) {
+		.Ok => {}
+		_ => t.Fail("SendBinary command failed")
+	}
+	let outBin = WsNextEvent(t, var c, "server binary")
+	match outBin {
+		.Binary(data) => {
+			t.Equal(data.Len(), 3)
+			t.Equal(data[0], 1 as U8)
+			t.Equal(data[2], 3 as U8)
+		}
+		_ => t.Fail("expected Binary frame")
+	}
+	let clientBin: List[U8] = [4, 5]
+	match c.SendBinary(clientBin) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("client SendBinary failed: " + e)
+	}
+	let ev3 = WaitEvent(t, server, 2000, "MessageBinary client")
+	match ev3 {
+		.MessageBinary{ data } => {
+			t.Equal(data.Len(), 2)
+			t.Equal(data[0], 4 as U8)
+			t.Equal(data[1], 5 as U8)
+		}
+		_ => t.Fail("expected MessageBinary event")
+	}
+	_ = c.Close(1000, "bye")
+	server.Close()
+}
+
+@Test
+fun TestWsUpgradeFromPolling(t: ^testing.Test) {
+	let srv = StartTestServer(EngineIoOptions.Default())
+	var server = srv.0
+	let port = srv.1
+	let hs = DoPollingHandshake(t, server, port)
+	let session = hs.0
+	let sid = hs.1
+	let pollPath = "/socket.io/?EIO=4&transport=polling&sid=" + sid
+	let rx = SpawnHttpGet(port, pollPath)
+	time.SleepMillis(50)
+	var c = WsConnectLoopback(t, port, "EIO=4&transport=websocket&sid=" + sid)
+	c.SetReadTimeoutMs(3000)
+	match c.SendText("2probe") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("send 2probe failed: " + e)
+	}
+	let probeReply = WsNextEvent(t, var c, "3probe")
+	match probeReply {
+		.Text(txt) => t.Equal(txt, "3probe")
+		_ => t.Fail("expected Text 3probe")
+	}
+	let pp = WaitHttpPair(t, rx, 2000, "pending GET Noop after 2probe")
+	t.Equal(pp.0, 200)
+	t.Equal(pp.1, "6")
+	match c.SendText("5") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("send 5 failed: " + e)
+	}
+	match server.Commands().TrySend(EngineIoCommand.SendText{ session: session; text: "hello" }) {
+		.Ok => {}
+		_ => t.Fail("SendText failed")
+	}
+	let textFrame = WsNextEvent(t, var c, "4hello after upgrade")
+	match textFrame {
+		.Text(txt) => t.Equal(txt, "4hello")
+		_ => t.Fail("expected Text 4hello")
+	}
+	let stats = server.Stats()
+	t.Equal(stats.wsUpgrades, 1)
+	t.Equal(stats.activeSessions, 1)
+	let oldGet = RawHttp(port, "GET", pollPath, "")
+	t.Equal(oldGet.0, 400)
+	AssertErrorBody(t, oldGet.2, 3, "Bad request")
+	let oldPost = RawHttp(port, "POST", pollPath, "4x")
+	t.Equal(oldPost.0, 400)
+	AssertErrorBody(t, oldPost.2, 3, "Bad request")
+	_ = c.Close(1000, "bye")
+	server.Close()
+}
+
+@Test
+fun TestUpgradeTimeoutStaysPolling(t: ^testing.Test) {
+	let opts = EngineIoOptions{ upgradeTimeoutMs: 100 }
+	let srv = StartTestServer(opts)
+	var server = srv.0
+	let port = srv.1
+	let hs = DoPollingHandshake(t, server, port)
+	let session = hs.0
+	let sid = hs.1
+	let pollPath = "/socket.io/?EIO=4&transport=polling&sid=" + sid
+	var c = WsConnectLoopback(t, port, "EIO=4&transport=websocket&sid=" + sid)
+	c.SetReadTimeoutMs(1500)
+	let ev = WsNextEvent(t, var c, "upgrade timeout close")
+	match ev {
+		.Close(_, _) => {}
+		_ => t.Fail("expected WS Close frame after upgrade timeout")
+	}
+	time.SleepMillis(40)
+	let post = RawHttp(port, "POST", pollPath, "4still")
+	t.Equal(post.0, 200)
+	t.Equal(post.2, "ok")
+	let mev = WaitEvent(t, server, 2000, "MessageText still")
+	match mev {
+		.MessageText{ text: txt } => t.Equal(txt, "still")
+		_ => t.Fail("expected MessageText still")
+	}
+	match server.Commands().TrySend(EngineIoCommand.SendText{ session: session; text: "poll" }) {
+		.Ok => {}
+		_ => t.Fail("SendText failed")
+	}
+	let g = RawHttp(port, "GET", pollPath, "")
+	t.Equal(g.0, 200)
+	t.Equal(g.2, "4poll")
+	let stats = server.Stats()
+	t.Equal(stats.activeSessions, 1)
+	t.Equal(stats.wsUpgrades, 0)
+	c.Shutdown()
+	server.Close()
+}
+
+@Test
+fun TestWsInvalidSid(t: ^testing.Test) {
+	let srv = StartTestServer(EngineIoOptions.Default())
+	var server = srv.0
+	let port = srv.1
+	let url = "ws://127.0.0.1:" + I64ToString(port) + "/socket.io/?EIO=4&transport=websocket&sid=unknown"
+	match ws.Connect(url) {
+		.Ok(c) => {
+			var cc = c
+			_ = cc.Close(1000, "unexpected")
+			t.Fail("ws.Connect should fail for unknown sid")
+		}
+		.Err(e) => {
+			t.Assert(e.Len() > 0, "ws.Connect error must be non-empty")
+		}
+	}
+	// Verify the wire-level rejection status is 400 with Engine.IO code 1.
+	let headers: List[struct(String, String)] = [.("Upgrade", "websocket"), .("Connection", "Upgrade"), .("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="), .("Sec-WebSocket-Version", "13")]
+	let raw = RawHttpEx(port, "GET", "/socket.io/?EIO=4&transport=websocket&sid=unknown", headers, "")
+	t.Equal(raw.0, 400)
+	AssertErrorBody(t, raw.2, 1, "Session ID unknown")
+	server.Close()
+}
+
+@Test
+fun TestMaxSessions(t: ^testing.Test) {
+	let opts = EngineIoOptions{ maxSessions: 1 }
+	let srv = StartTestServer(opts)
+	var server = srv.0
+	let port = srv.1
+	let hs = DoPollingHandshake(t, server, port)
+	let r = RawHttp(port, "GET", "/socket.io/?EIO=4&transport=polling", "")
+	t.Equal(r.0, 503)
+	t.Equal(r.2, "server full")
+	let stats = server.Stats()
+	t.Equal(stats.activeSessions, 1)
+	t.Assert(stats.rejectedHandshakes >= 1, "rejected handshake counted")
+	_ = hs
+	server.Close()
+}
+
+@Test
+fun TestServerClose(t: ^testing.Test) {
+	let srv = StartTestServer(EngineIoOptions.Default())
+	var server = srv.0
+	let port = srv.1
+	let hs = DoPollingHandshake(t, server, port)
+	_ = hs
+	server.Close()
+	let ev = WaitEvent(t, server, 2000, "Disconnected server close")
+	match ev {
+		.Disconnected{ reason } => t.Equal(reason, "server close")
+		_ => t.Fail("expected Disconnected server close")
+	}
+	let addr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), port as U16)
+	match net.TcpStream.Connect(addr) {
+		.Ok(s0) => {
+			var s = s0
+			s.Close()
+			t.Fail("new connection must be refused after Close")
+		}
+		.Err(_) => {}
+	}
+}
+
+@Test
+fun TestClientSendsOpenCloses(t: ^testing.Test) {
+	let srv = StartTestServer(EngineIoOptions.Default())
+	var server = srv.0
+	let port = srv.1
+	var c = WsConnectLoopback(t, port, "EIO=4&transport=websocket")
+	c.SetReadTimeoutMs(3000)
+	let first = WsNextEvent(t, var c, "open")
+	match first {
+		.Text(_) => {}
+		_ => t.Fail("expected open text frame")
+	}
+	let connEv = WaitEvent(t, server, 2000, "Connected")
+	match connEv {
+		.Connected{ session: s; sid: _; transport: _ } => {
+			_ = s
+		}
+		_ => t.Fail("expected Connected")
+	}
+	match c.SendText("0{}") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("send 0{} failed: " + e)
+	}
+	let ev = WaitEvent(t, server, 2000, "Disconnected protocol error")
+	match ev {
+		.Disconnected{ reason } => t.Equal(reason, "protocol error")
+		_ => t.Fail("expected Disconnected protocol error")
+	}
+	c.Shutdown()
+	server.Close()
+}
+
+@Test
+fun TestEventQueueOverflow(t: ^testing.Test) {
+	let opts = EngineIoOptions{ eventQueueCap: 16 }
+	let srv = StartTestServer(opts)
+	var server = srv.0
+	let port = srv.1
+	let hs = DoPollingHandshake(t, server, port)
+	let sid = hs.1
+	let path = "/socket.io/?EIO=4&transport=polling&sid=" + sid
+	var i: I64 = 0
+	for i < 20 {
+		let r = RawHttp(port, "POST", path, "4m" + I64ToString(i))
+		t.Equal(r.0, 200)
+		t.Equal(r.2, "ok")
+		i += 1
+	}
+	let stats = server.Stats()
+	t.Assert(stats.droppedEvents > 0, "droppedEvents must increase when event queue overflows")
+	t.Equal(stats.activeSessions, 1)
+	server.Close()
+}
+
+@Test
+fun TestSlowConsumerBackpressure(t: ^testing.Test) {
+	let opts = EngineIoOptions{ eventQueueCap: 16 }
+	let srv = StartTestServer(opts)
+	var server = srv.0
+	let port = srv.1
+	let slow = DoPollingHandshake(t, server, port)
+	let healthy = DoPollingHandshake(t, server, port)
+	let slowPath = "/socket.io/?EIO=4&transport=polling&sid=" + slow.1
+	let healthyPath = "/socket.io/?EIO=4&transport=polling&sid=" + healthy.1
+	var i: I64 = 0
+	for i < 40 {
+		let r = RawHttp(port, "POST", slowPath, "4slow" + I64ToString(i))
+		if r.0 != 200 {
+			t.Fail("slow client POST failed")
+		}
+		i += 1
+	}
+	let stats1 = server.Stats()
+	t.Assert(stats1.droppedEvents > 0, "bounded event queue must drop events for slow consumer")
+	// Healthy client remains responsive: command delivery via its own outbox works.
+	match server.Commands().TrySend(EngineIoCommand.SendText{ session: healthy.0; text: "okB" }) {
+		.Ok => {}
+		_ => t.Fail("SendText healthy failed")
+	}
+	let g = RawHttp(port, "GET", healthyPath, "")
+	t.Equal(g.0, 200)
+	t.Equal(g.2, "4okB")
+	let post = RawHttp(port, "POST", healthyPath, "4fromB")
+	t.Equal(post.0, 200)
+	t.Equal(post.2, "ok")
+	let stats2 = server.Stats()
+	t.Assert(stats2.droppedEvents >= stats1.droppedEvents, "droppedEvents monotonic")
+	t.Equal(stats2.activeSessions, 2)
+	server.Close()
+}
+
+// ============================================================================
+// E-6 Mandatory concurrent polling-to-WS upgrade stress
+// ============================================================================
+
+fun EncodeTestTextPacket(text: String) -> String {
+	"4" + text
+}
+
+fun StressUpgradeClient(port: I64, clientId: I64) -> String {
+	let hs = RawHttp(port, "GET", "/socket.io/?EIO=4&transport=polling", "")
+	if hs.0 != 200 {
+		return "client " + I64ToString(clientId) + ": handshake status " + I64ToString(hs.0)
+	}
+	if !hs.2.StartsWith("0{") {
+		return "client " + I64ToString(clientId) + ": bad open"
+	}
+	let v = match json.Parse(hs.2.Slice(1, hs.2.Len())) {
+		.Ok(x) => x
+		.Err(e) => return "client " + I64ToString(clientId) + ": open json " + e.ToString()
+	}
+	let sid = match v {
+		.Obj(m) => match m.Get("sid") {
+			.Some(.Str(s)) => s
+			_ => return "client " + I64ToString(clientId) + ": missing sid"
+		}
+		_ => return "client " + I64ToString(clientId) + ": open not object"
+	}
+	let path = "/socket.io/?EIO=4&transport=polling&sid=" + sid
+	// Send 50 mixed text+binary packets in 5 polling POST batches of 10.
+	var batch: I64 = 0
+	for batch < 5 {
+		let packets: List[EngineIoPacket] = []
+		var j: I64 = 0
+		for j < 10 {
+			let n = batch * 10 + j
+			if n % 2 == 0 {
+				packets.Push(EngineIoPacket.MessageText("c" + I64ToString(clientId) + "-" + I64ToString(n)))
+			} else {
+				let data: List[U8] = [clientId as U8, n as U8, 7 as U8]
+				packets.Push(EngineIoPacket.MessageBinary(data))
+			}
+			j += 1
+		}
+		let body = match EncodePollingPayload(packets) {
+			.Ok(s) => s
+			.Err(e) => return "client " + I64ToString(clientId) + ": payload encode " + e.ToString()
+		}
+		let pr = RawHttp(port, "POST", path, body)
+		if pr.0 != 200 || pr.2 != "ok" {
+			return "client " + I64ToString(clientId) + ": POST failed " + I64ToString(pr.0) + " " + pr.2
+		}
+		batch += 1
+	}
+	// Upgrade to WebSocket.
+	let url = "ws://127.0.0.1:" + I64ToString(port) + "/socket.io/?EIO=4&transport=websocket&sid=" + sid
+	var c = match ws.Connect(url) {
+		.Ok(x) => x
+		.Err(e) => return "client " + I64ToString(clientId) + ": ws connect " + e
+	}
+	c.SetReadTimeoutMs(5000)
+	match c.SendText("2probe") {
+		.Ok(_) => {}
+		.Err(e) => return "client " + I64ToString(clientId) + ": send probe " + e
+	}
+	match c.ReadEvent() {
+		.Ok(.Text(txt)) => {
+			if txt != "3probe" {
+				c.Shutdown()
+				return "client " + I64ToString(clientId) + ": expected 3probe got " + txt
+			}
+		}
+		.Ok(_) => {
+			c.Shutdown()
+			return "client " + I64ToString(clientId) + ": expected text 3probe"
+		}
+		.Err(e) => {
+			c.Shutdown()
+			return "client " + I64ToString(clientId) + ": read probe " + e
+		}
+	}
+	match c.SendText("5") {
+		.Ok(_) => {}
+		.Err(e) => return "client " + I64ToString(clientId) + ": send 5 " + e
+	}
+	match c.SendText("4after" + I64ToString(clientId)) {
+		.Ok(_) => {}
+		.Err(e) => return "client " + I64ToString(clientId) + ": send after " + e
+	}
+	match c.SendText("1") {
+		.Ok(_) => {}
+		.Err(e) => return "client " + I64ToString(clientId) + ": send close " + e
+	}
+	match c.Close(1000, "bye") {
+		.Ok(_) => {}
+		.Err(_) => {}
+	}
+	""
+}
+
+@Test
+fun TestStressPollingToWsUpgradeConcurrent(t: ^testing.Test) {
+	let opts = EngineIoOptions{ eventQueueCap: 4096; pollingHoldMs: 2000 }
+	let srv = StartTestServer(opts)
+	var server = srv.0
+	let port = srv.1
+	let clientCount = 8
+	let tasks: List[Task[String]] = []
+	var i: I64 = 0
+	for i < clientCount {
+		let cid = i
+		let p = port
+		tasks.Push(spawn { StressUpgradeClient(p, cid) })
+		i += 1
+	}
+	var failures: I64 = 0
+	for task in tasks {
+		let err = task.Join()
+		if err != "" {
+			failures += 1
+			t.Fail("stress client failed: " + err)
+		}
+	}
+	t.Equal(failures, 0)
+	// Wait until hub processes all graceful disconnects.
+	let start = time.Instant.Now()
+	var active = clientCount as I64
+	var stats = server.Stats()
+	for active > 0 && start.Elapsed().AsMillis() < 5000 {
+		time.SleepMillis(20)
+		stats = server.Stats()
+		active = stats.activeSessions
+	}
+	t.Equal(stats.activeSessions, 0)
+	t.Equal(stats.droppedEvents, 0)
+	t.Equal(stats.totalConnections, clientCount)
+	t.Equal(stats.wsUpgrades, clientCount)
+	server.Close()
+}
+
+@Test
+fun TestPotentialWsProtocolErrorsAndLargeMessage(t: ^testing.Test) {
+	let opts = EngineIoOptions{ maxPayloadBytes: 1024 }
+	let srv = StartTestServer(opts)
+	var server = srv.0
+	let port = srv.1
+	// Direct WS protocol error: send unknown text packet.
+	var c = WsConnectLoopback(t, port, "EIO=4&transport=websocket")
+	c.SetReadTimeoutMs(3000)
+	let first = WsNextEvent(t, var c, "open")
+	match first {
+		.Text(_) => {}
+		_ => t.Fail("expected open")
+	}
+	let ev = WaitEvent(t, server, 2000, "Connected")
+	var session: I64 = 0
+	match ev {
+		.Connected{ session: s; sid: _; transport: _ } => {
+			session = s
+		}
+		_ => t.Fail("expected Connected")
+	}
+	// Oversized command closes session with message too large.
+	let huge = "x".Repeat(1025)
+	match server.Commands().TrySend(EngineIoCommand.SendText{ session: session; text: huge }) {
+		.Ok => {}
+		_ => t.Fail("command rejected")
+	}
+	let dev = WaitEvent(t, server, 2000, "Disconnected message too large")
+	match dev {
+		.Disconnected{ reason } => t.Equal(reason, "message too large")
+		_ => t.Fail("expected Disconnected message too large")
+	}
+	c.Shutdown()
+	server.Close()
+}

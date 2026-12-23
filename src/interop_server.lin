@@ -1,0 +1,97 @@
+//! Engine.IO v4 Node interop server (run via `lin run src/interop_server.lin -- --port 0`).
+
+@file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import std.os
+
+fun InteropParsePort(s: String) -> I64 {
+	var acc: I64 = 0
+	var i: I64 = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b >= b'0' && b <= b'9' {
+			acc = acc * 10 + (b - b'0') as I64
+		}
+		i += 1
+	}
+	acc
+}
+
+fun InteropPortArg() -> I64 {
+	let args = os.Args()
+	var i: I64 = 0
+	var port: I64 = 0
+	for i < args.Len() {
+		if args[i] == "--port" && i + 1 < args.Len() {
+			port = InteropParsePort(args[i + 1])
+		}
+		i += 1
+	}
+	port
+}
+
+pub fun Main() -> I64 {
+	let portArg = InteropPortArg()
+	var server = match EngineIoServer.New(EngineIoOptions.Default()) {
+		.Ok(s) => s
+		.Err(e) => {
+			Println("server new failed: " + e.ToString())
+			return 1
+		}
+	}
+	match server.Listen("127.0.0.1", portArg) {
+		.Ok(_) => {}
+		.Err(e) => {
+			Println("listen failed: " + e.ToString())
+			return 1
+		}
+	}
+	match server.Start() {
+		.Ok(_) => {}
+		.Err(e) => {
+			Println("start failed: " + e.ToString())
+			return 1
+		}
+	}
+	Println(I64ToString(server.Port()))
+	let events = server.Events()
+	let cmds = server.Commands()
+	var everConnected = false
+	var active: I64 = 0
+	for true {
+		match events.RecvTimeoutMs(100) {
+			.Ok(ev) => {
+				match ev {
+					.Connected{ session; sid; transport: _ } => {
+						everConnected = true
+						active += 1
+						_ = cmds.TrySend(EngineIoCommand.SendText{ session: session; text: "hello " + sid })
+						let data: List[U8] = [1, 2, 3, 4]
+						_ = cmds.TrySend(EngineIoCommand.SendBinary{ session: session; data: data })
+					}
+					.MessageText{ session; text } => {
+						if text == "quit" {
+							_ = cmds.TrySend(EngineIoCommand.CloseSession{ session: session; reason: "client quit" })
+						} else if text.StartsWith("echo:") {
+							let payload = text.Slice(5, text.Len())
+							_ = cmds.TrySend(EngineIoCommand.SendText{ session: session; text: payload })
+						}
+					}
+					.MessageBinary{ session; data } => {
+						_ = cmds.TrySend(EngineIoCommand.SendBinary{ session: session; data: data })
+					}
+					.Disconnected{ session: _; reason: _ } => {
+						active -= 1
+					}
+				}
+			}
+			.Empty => {}
+			.Closed => {
+				break
+			}
+		}
+		if everConnected && active == 0 { break }
+	}
+	server.Close()
+	0
+}

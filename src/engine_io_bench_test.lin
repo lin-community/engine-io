@@ -1,0 +1,130 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Bench
+fun BenchEncodeDecodePacketText(b: ^testing.Bench) {
+	let samples: List[String] = ["", "a", "hello", "probe", "4hello world", "{\"sid\":\"abcdefghijklmnopqrst\",\"upgrades\":[\"websocket\"]}", "padding-0123456789abcdef0123456789abcdef", "short-message"]
+	let tick = box 0
+	let sink = box 0
+	b.Iter(() => {
+		let idx = *tick % samples.Len()
+		*tick = *tick + 1
+		let p = EngineIoPacket.MessageText(samples[idx])
+		let enc = match EncodePacketText(p) {
+			.Ok(s) => s
+			.Err(_) => ""
+		}
+		let dec = match DecodePacketText(enc) {
+			.Ok(d) => d
+			.Err(_) => EngineIoPacket.Noop
+		}
+		let n = match dec {
+			.MessageText(s) => s.Len()
+			_ => 0
+		}
+		*sink = *sink + enc.Len() + n
+	})
+	b.Keep(*sink)
+}
+
+@Bench
+fun BenchPollingPayload16Packets(b: ^testing.Bench) {
+	let packets: List[EngineIoPacket] = []
+	var i: I64 = 0
+	for i < 16 {
+		if i % 4 == 3 {
+			let data: List[U8] = [i as U8, 1 as U8, 2 as U8, 3 as U8]
+			packets.Push(EngineIoPacket.MessageBinary(data))
+		} else {
+			packets.Push(EngineIoPacket.MessageText("message-" + I64ToString(i) + "-payload"))
+		}
+		i += 1
+	}
+	let sink = box 0
+	b.Iter(() => {
+		let body = match EncodePollingPayload(packets) {
+			.Ok(s) => s
+			.Err(_) => ""
+		}
+		let decoded = match DecodePollingPayload(body) {
+			.Ok(v) => v
+			.Err(_) => {
+				let empty: List[EngineIoPacket] = []
+				empty
+			}
+		}
+		*sink = *sink + body.Len() + decoded.Len()
+	})
+	b.Keep(*sink)
+}
+
+@Bench
+fun BenchSessionTick1000(b: ^testing.Bench) {
+	let opts = EngineIoOptions{ pingIntervalMs: 100; pingTimeoutMs: 300 }
+	let sessions: List[EngineIoSession] = []
+	var i: I64 = 0
+	for i < 1000 {
+		var s = EngineIoSession.New(i + 1, "sid", .Polling, 0)
+		s.lastPingMs = i % 50 * 5
+		if i % 7 == 0 {
+			s.awaitingPongSince = 1
+		}
+		sessions.Push(s)
+		i += 1
+	}
+	let tick = box 0
+	let sink = box 0
+	b.Iter(() => {
+		*tick = *tick + 1
+		let now = 500 + *tick % 200
+		var due: I64 = 0
+		var j: I64 = 0
+		for j < sessions.Len() {
+			let s = sessions[j]
+			if s.ShouldTimeout(opts, now) || s.ShouldSendPing(opts, now) {
+				due += 1
+			}
+			j += 1
+		}
+		*sink = *sink + due
+	})
+	b.Keep(*sink)
+}
+
+@Bench
+fun BenchPollingBinaryRoundTrip1KiB(b: ^testing.Bench) {
+	let data: List[U8] = []
+	var i: I64 = 0
+	for i < 1024 {
+		data.Push((i % 251) as U8)
+		i += 1
+	}
+	let packets: List[EngineIoPacket] = [EngineIoPacket.MessageBinary(data)]
+	let sink = box 0
+	b.SetBytes(1024)
+	b.Iter(() => {
+		let body = match EncodePollingPayload(packets) {
+			.Ok(s) => s
+			.Err(_) => ""
+		}
+		let decoded = match DecodePollingPayload(body) {
+			.Ok(v) => v
+			.Err(_) => {
+				let empty: List[EngineIoPacket] = []
+				empty
+			}
+		}
+		var bytes: I64 = 0
+		if decoded.Len() == 1 {
+			match decoded[0] {
+				.MessageBinary(raw) => {
+					bytes = raw.Len()
+				}
+				_ => {}
+			}
+		}
+		*sink = *sink + body.Len() + bytes
+	})
+	b.Keep(*sink)
+}

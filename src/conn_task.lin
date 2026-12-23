@@ -1,0 +1,132 @@
+//! Per-TCP-connection task: minimal HTTP request read, path/OPTIONS handling, polling hub
+//! round-trip, and WebSocket upgrade handoff.
+
+@file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import std.http
+import std.io
+import std.net
+import std.strings
+import std.time
+import ws
+
+fun ReqHasUpgradeWebsocket(req: http.Request) -> Bool {
+	match req.Header("Upgrade") {
+		.Some(v) => v.Trim().ToAsciiLower() == "websocket"
+		.None => false
+	}
+}
+
+fun WriteConnError(stream: net.TcpStream, opts: EngineIoOptions, status: I64, statusText: String, contentType: String, body: String) {
+	_ = WriteHttpResponse(stream, status, statusText, contentType, CorsHeaders(opts), body)
+}
+
+fun HandleWsConn(var stream: net.TcpStream, opts: EngineIoOptions, head: HttpHead, params: List[struct(String, String)], hubTx: Sender[HubMsg]) -> Unit {
+	let outCh = Channel[WsOut].New(256)
+	let outPair = outCh.Split()
+	let outTx = outPair.0
+	let outRx = outPair.1
+	let decCh = Channel[WsDecision].New(1)
+	let decPair = decCh.Split()
+	let decTx = decPair.0
+	let decRx = decPair.1
+	let inCh = Channel[WsInbound].New(1)
+	let inPair = inCh.Split()
+	let inTx = inPair.0
+	_ = hubTx <- HubMsg.WsUpgrade{
+		req: head.req
+		query: params
+		leftover: head.leftover
+		out: outTx
+		inbound: inTx
+		decision: decTx
+	}
+	match decRx.RecvTimeoutMs(5000) {
+		.Ok(decision) => {
+			match decision {
+				.Reject{ status; statusText; contentType; body } => {
+					WriteConnError(stream, opts, status, statusText, contentType, body)
+				}
+				.Accept{ session; out } => {
+					_ = out
+					match ws.AcceptUpgrade(stream, head.req, head.leftover) {
+						.Ok(conn) => {
+							var wsConn = conn
+							RunWsTask(var wsConn, session, hubTx, outRx)
+						}
+						.Err(_) => {
+							_ = hubTx <- HubMsg.WsInbound{ session: session; msg: WsInbound.Closed("handshake failed") }
+						}
+					}
+				}
+			}
+		}
+		.Empty => {
+			WriteConnError(stream, opts, 503, "Service Unavailable", "text/plain; charset=UTF-8", "timeout")
+		}
+		.Closed => {
+			WriteConnError(stream, opts, 503, "Service Unavailable", "text/plain; charset=UTF-8", "timeout")
+		}
+	}
+}
+
+pub fun ConnTask(stream0: net.TcpStream, opts: EngineIoOptions, hubTx: Sender[HubMsg]) -> Unit {
+	var stream = stream0
+	stream.SetReadTimeout(time.Duration.FromMillis(opts.httpReadTimeoutMs))
+	let head = match ReadHttpRequest(stream, opts.maxHttpHeaderBytes, opts.maxHttpBodyBytes) {
+		.Ok(h) => h
+		.Err(e) => {
+			match e.kind {
+				.TooLarge => {
+					WriteConnError(stream, opts, 413, "Payload Too Large", "text/plain; charset=UTF-8", "payload too large")
+				}
+				.BadRequest => {
+					let r = ErrorResponse(3, ErrorMessage(3))
+					WriteConnError(stream, opts, r.0, r.1, r.2, r.3)
+				}
+				_ => {}
+			}
+			var st = stream
+			st.Close()
+			return
+		}
+	}
+	let split = SplitPathQuery(head.req.path)
+	if split.0 != opts.path {
+		WriteConnError(stream, opts, 404, "Not Found", "text/plain; charset=UTF-8", "Not Found")
+		return
+	}
+	if head.req.method == "OPTIONS" {
+		let extra: List[struct(String, String)] = [.("Access-Control-Allow-Methods", "GET,POST"), .("Access-Control-Allow-Headers", "content-type"), .("Access-Control-Max-Age", "0")]
+		let cors = CorsHeaders(opts)
+		var ci: I64 = 0
+		for ci < cors.Len() {
+			extra.Push(cors[ci])
+			ci += 1
+		}
+		_ = WriteHttpResponse(stream, 204, "No Content", "text/plain; charset=UTF-8", extra, "")
+		return
+	}
+	let params = ParseQuery(split.1)
+	if QueryGet(params, "transport") == "websocket" && ReqHasUpgradeWebsocket(head.req) {
+		HandleWsConn(var stream, opts, head, params, hubTx)
+		return
+	}
+	let replyCh = Channel[HttpReply].New(1)
+	let replyPair = replyCh.Split()
+	let replyTx = replyPair.0
+	let replyRx = replyPair.1
+	_ = hubTx <- HubMsg.HttpReq{ head: head; reply: replyTx }
+	let waitMs = opts.pollingHoldMs + opts.httpReadTimeoutMs + 1000
+	match replyRx.RecvTimeoutMs(waitMs) {
+		.Ok(reply) => {
+			_ = WriteHttpResponse(stream, reply.status, reply.statusText, reply.contentType, reply.extraHeaders, reply.body)
+		}
+		.Empty => {
+			WriteConnError(stream, opts, 503, "Service Unavailable", "text/plain; charset=UTF-8", "timeout")
+		}
+		.Closed => {
+			WriteConnError(stream, opts, 503, "Service Unavailable", "text/plain; charset=UTF-8", "timeout")
+		}
+	}
+}

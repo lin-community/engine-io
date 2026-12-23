@@ -1,0 +1,177 @@
+//! Public Engine.IO server API and accept loop.
+
+@file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import std.net
+import std.time
+
+pub struct EngineIoServer {
+	opts: EngineIoOptions
+	listener: ?net.TcpListener
+	port: I64
+	cmdTx: Sender[EngineIoCommand]
+	cmdRx: Receiver[EngineIoCommand]
+	evTx: Sender[EngineIoEvent]
+	evRx: Receiver[EngineIoEvent]
+	hubTx: Sender[HubMsg]
+	hubRx: Receiver[HubMsg]
+	started: Bool
+	hasListener: Bool
+	closed: ^Bool
+}
+
+def EngineIoServer {
+	/// Validates `opts` and creates the bounded command/event channels and hub mailbox.
+	pub fun New(opts: EngineIoOptions) -> EngineIoServer ! EngineIoError {
+		try opts.Validate()
+		let cmdCh = Channel[EngineIoCommand].New(opts.commandQueueCap)
+		let cmdPair = cmdCh.Split()
+		let evCh = Channel[EngineIoEvent].New(opts.eventQueueCap)
+		let evPair = evCh.Split()
+		let hubCh = Channel[HubMsg].New(1024)
+		let hubPair = hubCh.Split()
+		.Ok(EngineIoServer{
+			opts: opts
+			listener: .None
+			port: 0
+			cmdTx: cmdPair.0
+			cmdRx: cmdPair.1
+			evTx: evPair.0
+			evRx: evPair.1
+			hubTx: hubPair.0
+			hubRx: hubPair.1
+			started: false
+			hasListener: false
+			closed: box false
+		})
+	}
+
+	/// Binds and listens on `host:port` (`"0.0.0.0"` / `"127.0.0.1"` / resolvable hosts).
+	pub fun Listen(var self, host: String, port: I64) -> Unit ! EngineIoError {
+		if *self.closed { return .Err(EngineIoError.New(.Closed, "server is closed")) }
+		if self.hasListener {
+			return .Err(EngineIoError.New(.InvalidConfig, "server is already listening"))
+		}
+		if port < 0 || port > 65535 {
+			return .Err(EngineIoError.New(.InvalidConfig, "port must be in [0, 65535]"))
+		}
+		var ipOpt: ?net.IpAddr = .None
+		match net.IpAddr.Parse(host) {
+			.Some(ip) => {
+				ipOpt = .Some(ip)
+			}
+			.None => {
+				match net.Resolve(host) {
+					.Ok(addrs) => {
+						if addrs.Len() > 0 {
+							ipOpt = .Some(addrs[0])
+						}
+					}
+					.Err(_) => {}
+				}
+			}
+		}
+		let ip = match ipOpt {
+			.Some(v) => v
+			.None => return .Err(EngineIoError.New(.Bind, "failed to resolve host: " + host))
+		}
+		let addr = net.SocketAddr.New(ip, port as U16)
+		let l = match net.TcpListener.Listen(addr) {
+			.Ok(v) => v
+			.Err(e) => return .Err(EngineIoError.New(.Bind, e.ToString()))
+		}
+		self.port = l.Port() as I64
+		self.listener = .Some(l)
+		self.hasListener = true
+		.Ok(.())
+	}
+
+	/// Returns the bound TCP port (0 before `Listen`).
+	pub fun Port(self) -> I64 {
+		self.port
+	}
+
+	/// Starts the accept loop and single-owner hub coroutines.
+	pub fun Start(var self) -> Unit ! EngineIoError {
+		if *self.closed { return .Err(EngineIoError.New(.Closed, "server is closed")) }
+		if self.started {
+			return .Err(EngineIoError.New(.InvalidConfig, "server already started"))
+		}
+		if !self.hasListener {
+			return .Err(EngineIoError.New(.InvalidConfig, "server is not listening"))
+		}
+		let listener = match self.listener {
+			.Some(v) => v
+			.None => return .Err(EngineIoError.New(.InvalidConfig, "server is not listening"))
+		}
+		self.started = true
+		let opts = self.opts
+		let cmdRx = self.cmdRx
+		let evTx = self.evTx
+		let hubRx = self.hubRx
+		let hubTx = self.hubTx
+		_ = spawn { HubLoop(opts, cmdRx, evTx, hubRx, listener) }
+		_ = spawn {
+			var errs: I64 = 0
+			for {
+				match listener.Accept() {
+					.Ok(s) => {
+						errs = 0
+						let st = s
+						_ = spawn { ConnTask(st, opts, hubTx) }
+					}
+					.Err(_) => {
+						errs += 1
+						if errs >= 5 { break }
+						time.SleepMillis(10)
+					}
+				}
+			}
+		}
+		.Ok(.())
+	}
+
+	/// Returns the application event receiver.
+	pub fun Events(self) -> Receiver[EngineIoEvent] {
+		self.evRx
+	}
+
+	/// Returns the command sender.
+	pub fun Commands(self) -> Sender[EngineIoCommand] {
+		self.cmdTx
+	}
+
+	/// Requests a stats snapshot from the hub (returns all zeros when closed or timed out).
+	pub fun Stats(self) -> EngineIoStats {
+		if *self.closed { return HubZeroStats() }
+		let ch = Channel[EngineIoStats].New(1)
+		let pair = ch.Split()
+		let reply = pair.0
+		let rx = pair.1
+		match self.cmdTx.TrySend(EngineIoCommand.GetStats{ reply: reply }) {
+			.Ok => {
+				match rx.RecvTimeoutMs(1000) {
+					.Ok(s) => s
+					.Empty => HubZeroStats()
+					.Closed => HubZeroStats()
+				}
+			}
+			.Full => HubZeroStats()
+			.Closed => HubZeroStats()
+		}
+	}
+
+	/// Idempotent shutdown: closes the listener and asks the hub to close all sessions.
+	pub fun Close(self) {
+		if *self.closed { return }
+		*self.closed = true
+		match self.listener {
+			.Some(l) => {
+				var ll = l
+				ll.Close()
+			}
+			.None => {}
+		}
+		_ = self.cmdTx.TrySend(EngineIoCommand.Shutdown)
+	}
+}

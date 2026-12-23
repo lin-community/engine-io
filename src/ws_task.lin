@@ -1,0 +1,83 @@
+//! Per-WebSocket-connection task: 10 ms poll read loop forwarding inbound events to the hub
+//! and draining the hub's outbound `WsOut` channel onto the connection.
+
+@file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import std.http
+import std.net
+import ws
+
+fun SendWsInbound(hubTx: Sender[HubMsg], session: I64, msg: WsInbound) {
+	_ = hubTx <- HubMsg.WsInbound{ session: session; msg: msg }
+}
+
+pub fun RunWsTask(var conn: ws.Conn, session: I64, hubTx: Sender[HubMsg], outRx: Receiver[WsOut]) -> Unit {
+	conn.SetReadTimeoutMs(10)
+	var running = true
+	for running {
+		match conn.ReadEvent() {
+			.Ok(ev) => {
+				match ev {
+					.Text(s) => {
+						SendWsInbound(hubTx, session, WsInbound.Text(s))
+					}
+					.Binary(b) => {
+						SendWsInbound(hubTx, session, WsInbound.Binary(b))
+					}
+					.Close(_, _) => {
+						SendWsInbound(hubTx, session, WsInbound.Closed("client close"))
+						running = false
+					}
+					.Ping(_) => {}
+					.Pong(_) => {}
+				}
+			}
+			.Err(e) => {
+				if e != ws.ERR_READ_TIMEOUT {
+					SendWsInbound(hubTx, session, WsInbound.Closed("transport error"))
+					running = false
+				}
+			}
+		}
+		if running {
+			for true {
+				match outRx.TryRecv() {
+					.Ok(out) => {
+						match out {
+							.Text(text) => {
+								match conn.SendText(text) {
+									.Ok(_) => {}
+									.Err(_) => {
+										SendWsInbound(hubTx, session, WsInbound.Closed("transport error"))
+										running = false
+									}
+								}
+							}
+							.Binary(data) => {
+								match conn.SendBinary(data) {
+									.Ok(_) => {}
+									.Err(_) => {
+										SendWsInbound(hubTx, session, WsInbound.Closed("transport error"))
+										running = false
+									}
+								}
+							}
+							.Close => {
+								_ = conn.Close(1000, "server close")
+								running = false
+							}
+						}
+						if !running { break }
+					}
+					.Empty => break
+					.Closed => {
+						running = false
+						break
+					}
+				}
+			}
+		}
+	}
+	conn.Shutdown()
+	_ = hubTx.TrySend(HubMsg.WsOutClosed{ session: session })
+}

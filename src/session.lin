@@ -1,0 +1,112 @@
+//! Pure Engine.IO session state, sid generation, open payload, and heartbeat predicates.
+
+import std.encoding
+import std.rand
+
+pub enum SessionTransportState {
+	Polling
+	Upgrading
+	WebSocket
+	Closed
+}
+
+pub struct EngineIoSession {
+	pub session: I64
+	pub sid: String
+	pub state: SessionTransportState
+	pub outbox: List[EngineIoPacket]
+	pub lastPingMs: I64
+	pub awaitingPongSince: I64
+	pub upgradeSinceMs: I64
+	pub createdMs: I64
+}
+
+def EngineIoSession {
+	pub fun New(session: I64, sid: String, transport: EngineIoTransport, nowMs: I64) -> EngineIoSession {
+		let st = match transport {
+			.Polling => SessionTransportState.Polling
+			.WebSocket => SessionTransportState.WebSocket
+		}
+		let outbox: List[EngineIoPacket] = []
+		EngineIoSession{
+			session: session
+			sid: sid
+			state: st
+			outbox: outbox
+			lastPingMs: 0
+			awaitingPongSince: 0
+			upgradeSinceMs: 0
+			createdMs: nowMs
+		}
+	}
+
+	/// Returns `true` when a heartbeat ping should be sent at `nowMs`.
+	pub fun ShouldSendPing(self, opts: EngineIoOptions, nowMs: I64) -> Bool {
+		let isClosed = match self.state {
+			.Closed => true
+			_ => false
+		}
+		if isClosed { return false }
+		if self.awaitingPongSince != 0 { return false }
+		nowMs - self.lastPingMs >= opts.pingIntervalMs
+	}
+
+	/// Returns `true` when the session missed its pong deadline at `nowMs`.
+	pub fun ShouldTimeout(self, opts: EngineIoOptions, nowMs: I64) -> Bool {
+		let isClosed = match self.state {
+			.Closed => true
+			_ => false
+		}
+		if isClosed { return false }
+		if self.awaitingPongSince == 0 { return false }
+		nowMs - self.awaitingPongSince >= opts.pingTimeoutMs
+	}
+
+	/// Marks that a ping was emitted at `nowMs` and starts awaiting a pong.
+	pub fun MarkPingSent(var self, nowMs: I64) {
+		self.lastPingMs = nowMs
+		self.awaitingPongSince = nowMs
+	}
+
+	/// Clears the awaiting-pong flag when a pong arrives; pongs outside a wait window are ignored.
+	pub fun HandlePong(var self) {
+		if self.awaitingPongSince != 0 {
+			self.awaitingPongSince = 0
+		}
+	}
+}
+
+/// Generates a 20-character URL-safe Engine.IO session id (15 random bytes base64url, unpadded).
+pub fun GenerateSid() -> String ! EngineIoError {
+	let raw = match rand.RandomBytes(15) {
+		.Ok(b) => b
+		.Err(e) => return .Err(EngineIoError.New(.Io, e.ToString()))
+	}
+	.Ok(encoding.Base64UrlEncode(raw.AsSlice()))
+}
+
+/// Builds the Engine.IO v4 open packet JSON payload (without the leading `'0'` type byte).
+pub fun BuildOpenPayload(opts: EngineIoOptions, sid: String, upgrades: List[String]) -> String {
+	let sb = StringBuilder.WithCapacity(128)
+	sb.Append("{\"sid\":\"")
+	sb.Append(sid)
+	sb.Append("\",\"upgrades\":[")
+	var i: I64 = 0
+	for i < upgrades.Len() {
+		if i > 0 {
+			sb.Append(",")
+		}
+		sb.Append("\"")
+		sb.Append(upgrades[i])
+		sb.Append("\"")
+		i += 1
+	}
+	sb.Append("],\"pingInterval\":")
+	sb.AppendI64(opts.pingIntervalMs)
+	sb.Append(",\"pingTimeout\":")
+	sb.AppendI64(opts.pingTimeoutMs)
+	sb.Append(",\"maxPayload\":")
+	sb.AppendI64(opts.maxPayloadBytes)
+	sb.Append("}")
+	sb.Build()
+}

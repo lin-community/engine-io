@@ -1,0 +1,124 @@
+//! Engine.IO protocol v4 packet and polling payload codecs (pure functions).
+
+import std.encoding
+
+pub enum EngineIoPacket {
+	Open(String)
+	Close
+	Ping(String)
+	Pong(String)
+	MessageText(String)
+	MessageBinary(List[U8])
+	Upgrade
+	Noop
+}
+
+const RECORD_SEPARATOR: U8 = 0x1eu8
+
+/// Encodes a single Engine.IO packet as text (WebSocket text frame / polling text packet).
+/// `MessageBinary` cannot be text encoded and returns an error.
+pub fun EncodePacketText(p: EngineIoPacket) -> String ! EngineIoError {
+	match p {
+		.Open(data) => .Ok("0" + data)
+		.Close => .Ok("1")
+		.Ping(data) => .Ok("2" + data)
+		.Pong(data) => .Ok("3" + data)
+		.MessageText(text) => .Ok("4" + text)
+		.MessageBinary(_) => .Err(EngineIoError.New(.Protocol, "binary packet cannot be encoded as text"))
+		.Upgrade => .Ok("5")
+		.Noop => .Ok("6")
+	}
+}
+
+/// Decodes a single Engine.IO text packet (without polling payload separators).
+pub fun DecodePacketText(s: String) -> EngineIoPacket ! EngineIoError {
+	if s.Len() == 0 { return .Err(EngineIoError.New(.Protocol, "empty packet")) }
+	let kind = s.ByteAt(0)
+	let data = s.Slice(1, s.Len())
+	match kind {
+		b'0' => .Ok(EngineIoPacket.Open(data))
+		b'1' => {
+			if data.Len() != 0 {
+				return .Err(EngineIoError.New(.Protocol, "unexpected data for packet type"))
+			}
+			.Ok(EngineIoPacket.Close)
+		}
+		b'2' => .Ok(EngineIoPacket.Ping(data))
+		b'3' => .Ok(EngineIoPacket.Pong(data))
+		b'4' => .Ok(EngineIoPacket.MessageText(data))
+		b'5' => {
+			if data.Len() != 0 {
+				return .Err(EngineIoError.New(.Protocol, "unexpected data for packet type"))
+			}
+			.Ok(EngineIoPacket.Upgrade)
+		}
+		b'6' => {
+			if data.Len() != 0 {
+				return .Err(EngineIoError.New(.Protocol, "unexpected data for packet type"))
+			}
+			.Ok(EngineIoPacket.Noop)
+		}
+		b'b' => .Err(EngineIoError.New(.Protocol, "b prefix is only valid in polling payloads"))
+		_ => .Err(EngineIoError.New(.Protocol, "unknown packet type"))
+	}
+}
+
+/// Encodes a list of packets as an Engine.IO polling payload joined by `0x1e`.
+pub fun EncodePollingPayload(packets: List[EngineIoPacket]) -> String ! EngineIoError {
+	let n = packets.Len()
+	if n == 0 { return .Ok("") }
+	let sb = StringBuilder.WithCapacity(64)
+	var i: I64 = 0
+	for i < n {
+		if i > 0 {
+			sb.Append("\x1E")
+		}
+		let p = packets[i]
+		match p {
+			.MessageBinary(data) => {
+				sb.Append("b")
+				sb.Append(encoding.Base64Encode(data.AsSlice()))
+			}
+			_ => {
+				let text = try EncodePacketText(p)
+				sb.Append(text)
+			}
+		}
+		i += 1
+	}
+	.Ok(sb.Build())
+}
+
+/// Decodes an Engine.IO polling payload split on `0x1e` (supports `b` base64 binary packets).
+pub fun DecodePollingPayload(body: String) -> List[EngineIoPacket] ! EngineIoError {
+	let out: List[EngineIoPacket] = []
+	if body.Len() == 0 { return .Ok(out) }
+	let bytes = body.Bytes()
+	let total = bytes.Len()
+	var start: I64 = 0
+	var i: I64 = 0
+	for i <= total {
+		let atEnd = i == total
+		let isSep = if atEnd { true } else { bytes[i] == RECORD_SEPARATOR }
+		if isSep {
+			if i == start { return .Err(EngineIoError.New(.Protocol, "empty packet")) }
+			if bytes[start] == b'b' {
+				let b64 = String.FromBytes(bytes[start + 1..i])
+				let raw = match encoding.Base64Decode(b64) {
+					.Ok(v) => v
+					.Err(_) => return .Err(EngineIoError.New(.Protocol, "invalid base64 binary payload"))
+				}
+				out.Push(EngineIoPacket.MessageBinary(raw))
+			} else {
+				let seg = String.FromBytes(bytes[start..i])
+				match DecodePacketText(seg) {
+					.Ok(p) => out.Push(p)
+					.Err(e) => return .Err(e)
+				}
+			}
+			start = i + 1
+		}
+		i += 1
+	}
+	.Ok(out)
+}
