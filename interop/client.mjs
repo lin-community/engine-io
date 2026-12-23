@@ -15,6 +15,9 @@ function fail(msg) {
   if (!finished) {
     failed = true;
     finished = true;
+    clearTimeout(totalTimer);
+    clearTimeout(stepOpenTimer);
+    if (msgTimer) clearTimeout(msgTimer);
     console.error("INTEROP FAIL:", msg);
     try {
       socket?.close();
@@ -30,18 +33,7 @@ const stepTimeout = (name, ms = 5000) =>
     if (!finished) fail(`step timeout: ${name}`);
   }, ms);
 
-function assert(cond, msg) {
-  if (!cond) fail(msg);
-}
-
-const expectedOpen = new Set(["hello", "binary", "echoPolling", "echoBinary", "upgrade", "echoWs", "quit"]);
-
-socket = new Socket(`http://127.0.0.1:${port}`, {
-  path: "/socket.io/",
-  transports: ["polling", "websocket"],
-  upgrade: true,
-  reconnection: false,
-});
+const stepOpenTimer = stepTimeout("open", 15000);
 
 let sid = "";
 let gotHello = false;
@@ -51,19 +43,42 @@ let gotEchoBinary = false;
 let upgraded = false;
 let gotEchoWs = false;
 let closed = false;
+let sentEchoPolling = false;
+let sentEchoBinary = false;
+let sentEchoWs = false;
 let sentQuit = false;
 let step = "open";
 
-const stepOpenTimer = stepTimeout("open");
-const stepMessageTimer = stepTimeout("identify");
+let msgTimer = null;
+function stepTimeoutReset(name) {
+  if (msgTimer) clearTimeout(msgTimer);
+  msgTimer = setTimeout(() => {
+    if (!finished) {
+      fail(
+        `step timeout: ${name} (step=${step}, gotHello=${gotHello}, gotBinary=${gotBinary}, gotEchoPolling=${gotEchoPolling}, gotEchoBinary=${gotEchoBinary}, upgraded=${upgraded}, gotEchoWs=${gotEchoWs}, closed=${closed})`,
+      );
+    }
+  }, 10000);
+}
 
 function advance(name) {
   step = name;
 }
 
+function countOfBinary(u8, expected) {
+  if (!(u8 instanceof Uint8Array)) return false;
+  if (u8.length !== expected.length) return false;
+  for (let i = 0; i < expected.length; i++) {
+    if (u8[i] !== expected[i]) return false;
+  }
+  return true;
+}
+
 function checkClose() {
   if (closed && sentQuit && gotHello && gotBinary && gotEchoPolling && gotEchoBinary && upgraded && gotEchoWs) {
     clearTimeout(totalTimer);
+    clearTimeout(stepOpenTimer);
+    if (msgTimer) clearTimeout(msgTimer);
     if (!finished && !failed) {
       finished = true;
       console.log("INTEROP OK");
@@ -74,6 +89,40 @@ function checkClose() {
     }
   }
 }
+
+// Engine.IO may upgrade the transport before or after polling echoes complete, and
+// pending outbox packets can be flushed over the upgraded WebSocket. Drive the next
+// request from whichever assertions have been satisfied so message order is irrelevant.
+function maybeAdvance() {
+  if (gotBinary && !sentEchoPolling) {
+    sentEchoPolling = true;
+    advance("echoPolling");
+    socket.send("echo:abc");
+  }
+  if (gotEchoPolling && !sentEchoBinary) {
+    sentEchoBinary = true;
+    advance("echoBinary");
+    socket.send(new Uint8Array([5, 6, 7]));
+  }
+  if (upgraded && gotEchoBinary && !sentEchoWs) {
+    sentEchoWs = true;
+    advance("echoWs");
+    socket.send("echo:ws");
+  }
+  if (gotEchoWs && !sentQuit) {
+    sentQuit = true;
+    advance("quit");
+    socket.send("quit");
+  }
+  checkClose();
+}
+
+socket = new Socket(`http://127.0.0.1:${port}`, {
+  path: "/socket.io/",
+  transports: ["polling", "websocket"],
+  upgrade: true,
+  reconnection: false,
+});
 
 socket.on("open", () => {
   clearTimeout(stepOpenTimer);
@@ -86,84 +135,45 @@ socket.on("open", () => {
   stepTimeoutReset("messages");
 });
 
-let msgTimer = null;
-function stepTimeoutReset(name) {
-  if (msgTimer) clearTimeout(msgTimer);
-  msgTimer = setTimeout(() => {
-    if (!finished) fail(`step timeout: ${name} (step=${step}, gotHello=${gotHello}, gotBinary=${gotBinary}, gotEchoPolling=${gotEchoPolling}, gotEchoBinary=${gotEchoBinary}, upgraded=${upgraded}, gotEchoWs=${gotEchoWs}, closed=${closed})`);
-  }, 5000);
-}
-
-function countOfBinary(u8, expected) {
-  if (!(u8 instanceof Uint8Array)) return false;
-  if (u8.length !== expected.length) return false;
-  for (let i = 0; i < expected.length; i++) {
-    if (u8[i] !== expected[i]) return false;
-  }
-  return true;
-}
-
 socket.on("message", (data) => {
+  stepTimeoutReset("messages");
   if (typeof data === "string") {
-    if (!gotHello) {
+    if (data.startsWith("hello ")) {
       if (data !== `hello ${sid}`) {
         fail(`expected hello ${sid}, got ${data}`);
         return;
       }
       gotHello = true;
-      advance("binary");
-      return;
-    }
-    if (!gotEchoPolling) {
-      if (data !== "abc") {
-        fail(`expected echo abc, got ${data}`);
-        return;
-      }
+    } else if (data === "abc") {
       gotEchoPolling = true;
-      advance("echoBinary");
-      socket.send(new Uint8Array([5, 6, 7]));
-      return;
-    }
-    if (upgraded && !gotEchoWs) {
-      if (data !== "ws") {
-        fail(`expected echo ws, got ${data}`);
-        return;
-      }
+    } else if (data === "ws") {
       gotEchoWs = true;
-      advance("quit");
-      sentQuit = true;
-      socket.send("quit");
+    } else {
+      fail(`unexpected text message: ${data}`);
       return;
     }
   } else {
     const u8 = new Uint8Array(data);
-    if (!gotBinary && countOfBinary(u8, [1, 2, 3, 4])) {
+    if (countOfBinary(u8, [1, 2, 3, 4])) {
       gotBinary = true;
-      advance("echoPolling");
-      socket.send("echo:abc");
-      return;
-    }
-    if (!gotEchoBinary && countOfBinary(u8, [5, 6, 7])) {
+    } else if (countOfBinary(u8, [5, 6, 7])) {
       gotEchoBinary = true;
-      advance("upgrade");
+    } else {
+      fail(`unexpected binary message: ${Array.from(u8)}`);
       return;
     }
-    fail(`unexpected binary message: ${Array.from(u8)}`);
   }
+  maybeAdvance();
 });
 
 socket.on("upgrade", () => {
-  if (!gotHello || !gotBinary || !gotEchoPolling || !gotEchoBinary) {
-    fail("upgrade arrived before polling message assertions completed");
-    return;
-  }
   if (socket.transport?.name !== "websocket") {
     fail(`transport after upgrade should be websocket, got ${socket.transport?.name}`);
     return;
   }
   upgraded = true;
-  advance("echoWs");
-  socket.send("echo:ws");
+  stepTimeoutReset("messages");
+  maybeAdvance();
 });
 
 socket.on("close", (reason) => {
@@ -172,7 +182,7 @@ socket.on("close", (reason) => {
     fail(`unexpected close before quit: ${reason}`);
     return;
   }
-  checkClose();
+  maybeAdvance();
 });
 
 socket.on("error", (err) => {

@@ -363,6 +363,12 @@ fun HandlePollingGet(var state: HubState, opts: EngineIoOptions, evTx: Sender[En
 		SendErrorCode(var state, opts, reply, 1)
 		return
 	}
+	// A polling GET during an in-flight WebSocket upgrade must complete with a noop so the
+	// client can finish pausing its polling transport before sending the upgrade packet.
+	if HubStateIs(s, .Upgrading) {
+		SendRawReply(opts, reply, 200, "OK", "text/plain; charset=UTF-8", "6")
+		return
+	}
 	if state.pendingPoll.Get(id).IsSome() {
 		SendErrorCode(var state, opts, reply, 3)
 		return
