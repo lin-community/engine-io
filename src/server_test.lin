@@ -270,7 +270,7 @@ fun WsNextEvent(t: ^testing.Test, var c: ws.Conn, what: String) -> ws.Event {
 }
 
 fun WsConnectLoopback(t: ^testing.Test, port: I64, query: String) -> ws.Conn {
-	let url = "ws://127.0.0.1:" + I64ToString(port) + "/socket.io/?" + query
+	let url = "ws://127.0.0.1:" + port.ToString() + "/socket.io/?" + query
 	match ws.Connect(url) {
 		.Ok(c) => c
 		.Err(e) => {
@@ -437,8 +437,8 @@ fun TestPollingHoldNoop(t: ^testing.Test) {
 	let elapsed = start.Elapsed().AsMillis()
 	t.Equal(r.0, 200)
 	t.Equal(r.2, "6")
-	t.Assert(elapsed >= 80, "Noop should wait for pollingHoldMs, took " + I64ToString(elapsed) + "ms")
-	t.Assert(elapsed <= 800, "Noop should return promptly, took " + I64ToString(elapsed) + "ms")
+	t.Assert(elapsed >= 80, "Noop should wait for pollingHoldMs, took " + elapsed.ToString() + "ms")
+	t.Assert(elapsed <= 800, "Noop should return promptly, took " + elapsed.ToString() + "ms")
 	server.Close()
 }
 
@@ -596,7 +596,7 @@ fun TestHeartbeatPingTimeout(t: ^testing.Test) {
 		.Disconnected{ reason } => t.Equal(reason, "ping timeout")
 		_ => t.Fail("expected Disconnected ping timeout")
 	}
-	t.Assert(elapsed <= 500, "ping timeout should occur within pingTimeoutMs+200ms, took " + I64ToString(elapsed) + "ms")
+	t.Assert(elapsed <= 500, "ping timeout should occur within pingTimeoutMs+200ms, took " + elapsed.ToString() + "ms")
 	let g = RawHttp(port, "GET", path, "")
 	t.Equal(g.0, 400)
 	AssertErrorBody(t, g.2, 1, "Session ID unknown")
@@ -794,7 +794,7 @@ fun TestWsInvalidSid(t: ^testing.Test) {
 	let srv = StartTestServer(EngineIoOptions.Default())
 	var server = srv.0
 	let port = srv.1
-	let url = "ws://127.0.0.1:" + I64ToString(port) + "/socket.io/?EIO=4&transport=websocket&sid=unknown"
+	let url = "ws://127.0.0.1:" + port.ToString() + "/socket.io/?EIO=4&transport=websocket&sid=unknown"
 	match ws.Connect(url) {
 		.Ok(c) => {
 			var cc = c
@@ -897,7 +897,7 @@ fun TestEventQueueOverflow(t: ^testing.Test) {
 	let path = "/socket.io/?EIO=4&transport=polling&sid=" + sid
 	var i: I64 = 0
 	for i < 20 {
-		let r = RawHttp(port, "POST", path, "4m" + I64ToString(i))
+		let r = RawHttp(port, "POST", path, "4m" + i.ToString())
 		t.Equal(r.0, 200)
 		t.Equal(r.2, "ok")
 		i += 1
@@ -920,7 +920,7 @@ fun TestSlowConsumerBackpressure(t: ^testing.Test) {
 	let healthyPath = "/socket.io/?EIO=4&transport=polling&sid=" + healthy.1
 	var i: I64 = 0
 	for i < 40 {
-		let r = RawHttp(port, "POST", slowPath, "4slow" + I64ToString(i))
+		let r = RawHttp(port, "POST", slowPath, "4slow" + i.ToString())
 		if r.0 != 200 {
 			t.Fail("slow client POST failed")
 		}
@@ -956,21 +956,21 @@ fun EncodeTestTextPacket(text: String) -> String {
 fun StressUpgradeClient(port: I64, clientId: I64) -> String {
 	let hs = RawHttp(port, "GET", "/socket.io/?EIO=4&transport=polling", "")
 	if hs.0 != 200 {
-		return "client " + I64ToString(clientId) + ": handshake status " + I64ToString(hs.0)
+		return "client " + clientId.ToString() + ": handshake status " + hs.0.ToString()
 	}
 	if !hs.2.StartsWith("0{") {
-		return "client " + I64ToString(clientId) + ": bad open"
+		return "client " + clientId.ToString() + ": bad open"
 	}
 	let v = match json.Parse(hs.2.Slice(1, hs.2.Len())) {
 		.Ok(x) => x
-		.Err(e) => return "client " + I64ToString(clientId) + ": open json " + e.ToString()
+		.Err(e) => return "client " + clientId.ToString() + ": open json " + e.ToString()
 	}
 	let sid = match v {
 		.Obj(m) => match m.Get("sid") {
 			.Some(.Str(s)) => s
-			_ => return "client " + I64ToString(clientId) + ": missing sid"
+			_ => return "client " + clientId.ToString() + ": missing sid"
 		}
-		_ => return "client " + I64ToString(clientId) + ": open not object"
+		_ => return "client " + clientId.ToString() + ": open not object"
 	}
 	let path = "/socket.io/?EIO=4&transport=polling&sid=" + sid
 	// Send 50 mixed text+binary packets in 5 polling POST batches of 10.
@@ -981,7 +981,7 @@ fun StressUpgradeClient(port: I64, clientId: I64) -> String {
 		for j < 10 {
 			let n = batch * 10 + j
 			if n % 2 == 0 {
-				packets.Push(EngineIoPacket.MessageText("c" + I64ToString(clientId) + "-" + I64ToString(n)))
+				packets.Push(EngineIoPacket.MessageText("c" + clientId.ToString() + "-" + n.ToString()))
 			} else {
 				let data: List[U8] = [clientId as U8, n as U8, 7 as U8]
 				packets.Push(EngineIoPacket.MessageBinary(data))
@@ -990,52 +990,52 @@ fun StressUpgradeClient(port: I64, clientId: I64) -> String {
 		}
 		let body = match EncodePollingPayload(packets) {
 			.Ok(s) => s
-			.Err(e) => return "client " + I64ToString(clientId) + ": payload encode " + e.ToString()
+			.Err(e) => return "client " + clientId.ToString() + ": payload encode " + e.ToString()
 		}
 		let pr = RawHttp(port, "POST", path, body)
 		if pr.0 != 200 || pr.2 != "ok" {
-			return "client " + I64ToString(clientId) + ": POST failed " + I64ToString(pr.0) + " " + pr.2
+			return "client " + clientId.ToString() + ": POST failed " + pr.0.ToString() + " " + pr.2
 		}
 		batch += 1
 	}
 	// Upgrade to WebSocket.
-	let url = "ws://127.0.0.1:" + I64ToString(port) + "/socket.io/?EIO=4&transport=websocket&sid=" + sid
+	let url = "ws://127.0.0.1:" + port.ToString() + "/socket.io/?EIO=4&transport=websocket&sid=" + sid
 	var c = match ws.Connect(url) {
 		.Ok(x) => x
-		.Err(e) => return "client " + I64ToString(clientId) + ": ws connect " + e
+		.Err(e) => return "client " + clientId.ToString() + ": ws connect " + e
 	}
 	c.SetReadTimeoutMs(5000)
 	match c.SendText("2probe") {
 		.Ok(_) => {}
-		.Err(e) => return "client " + I64ToString(clientId) + ": send probe " + e
+		.Err(e) => return "client " + clientId.ToString() + ": send probe " + e
 	}
 	match c.ReadEvent() {
 		.Ok(.Text(txt)) => {
 			if txt != "3probe" {
 				c.Shutdown()
-				return "client " + I64ToString(clientId) + ": expected 3probe got " + txt
+				return "client " + clientId.ToString() + ": expected 3probe got " + txt
 			}
 		}
 		.Ok(_) => {
 			c.Shutdown()
-			return "client " + I64ToString(clientId) + ": expected text 3probe"
+			return "client " + clientId.ToString() + ": expected text 3probe"
 		}
 		.Err(e) => {
 			c.Shutdown()
-			return "client " + I64ToString(clientId) + ": read probe " + e
+			return "client " + clientId.ToString() + ": read probe " + e
 		}
 	}
 	match c.SendText("5") {
 		.Ok(_) => {}
-		.Err(e) => return "client " + I64ToString(clientId) + ": send 5 " + e
+		.Err(e) => return "client " + clientId.ToString() + ": send 5 " + e
 	}
-	match c.SendText("4after" + I64ToString(clientId)) {
+	match c.SendText("4after" + clientId.ToString()) {
 		.Ok(_) => {}
-		.Err(e) => return "client " + I64ToString(clientId) + ": send after " + e
+		.Err(e) => return "client " + clientId.ToString() + ": send after " + e
 	}
 	match c.SendText("1") {
 		.Ok(_) => {}
-		.Err(e) => return "client " + I64ToString(clientId) + ": send close " + e
+		.Err(e) => return "client " + clientId.ToString() + ": send close " + e
 	}
 	match c.Close(1000, "bye") {
 		.Ok(_) => {}

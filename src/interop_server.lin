@@ -53,7 +53,7 @@ pub fun Main() -> I64 {
 			return 1
 		}
 	}
-	Println(I64ToString(server.Port()))
+	Println(server.Port().ToString())
 	let events = server.Events()
 	let cmds = server.Commands()
 	var everConnected = false

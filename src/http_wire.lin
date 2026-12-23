@@ -368,7 +368,7 @@ fun HexDigit(v: U8) -> String {
 
 /// Builds the Engine.IO HTTP error response tuple: `(status, statusText, contentType, body)`.
 pub fun ErrorResponse(code: I64, message: String) -> struct(I64, String, String, String) {
-	let body = "{\"code\":" + I64ToString(code) + ",\"message\":\"" + JsonEscape(message) + "\"}"
+	let body = "{\"code\":" + code.ToString() + ",\"message\":\"" + JsonEscape(message) + "\"}"
 	.(400, "Bad Request", "application/json; charset=UTF-8", body)
 }
 

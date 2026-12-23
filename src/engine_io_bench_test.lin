@@ -37,7 +37,7 @@ fun BenchPollingPayload16Packets(b: ^testing.Bench) {
 			let data: List[U8] = [i as U8, 1 as U8, 2 as U8, 3 as U8]
 			packets.Push(EngineIoPacket.MessageBinary(data))
 		} else {
-			packets.Push(EngineIoPacket.MessageText("message-" + I64ToString(i) + "-payload"))
+			packets.Push(EngineIoPacket.MessageText("message-" + i.ToString() + "-payload"))
 		}
 		i += 1
 	}

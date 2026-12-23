@@ -591,7 +591,7 @@ fun TestReadHttpRequestTimeout(t: ^testing.Test) {
 		}
 	}
 	let elapsed = start.Elapsed().AsMillis()
-	t.Assert(elapsed <= 2000, "timeout must complete within 2s, took " + I64ToString(elapsed) + "ms")
+	t.Assert(elapsed <= 2000, "timeout must complete within 2s, took " + elapsed.ToString() + "ms")
 }
 
 @Test
