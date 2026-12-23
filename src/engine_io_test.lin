@@ -7,6 +7,53 @@ import std.rand
 import std.testing
 import std.time
 
+def EngineIoPacket: Eq {
+	pub fun Eq(self, other: EngineIoPacket) -> Bool {
+		match self {
+			.Open(a) => match other {
+				.Open(b) => a == b
+				_ => false
+			}
+			.Close => match other {
+				.Close => true
+				_ => false
+			}
+			.Ping(a) => match other {
+				.Ping(b) => a == b
+				_ => false
+			}
+			.Pong(a) => match other {
+				.Pong(b) => a == b
+				_ => false
+			}
+			.MessageText(a) => match other {
+				.MessageText(b) => a == b
+				_ => false
+			}
+			.MessageBinary(a) => match other {
+				.MessageBinary(b) => {
+					if a.Len() != b.Len() { return false }
+					var i: I64 = 0
+					for i < a.Len() {
+						if a[i] != b[i] { return false }
+						i += 1
+					}
+					true
+				}
+				_ => false
+			}
+			.Upgrade => match other {
+				.Upgrade => true
+				_ => false
+			}
+			.Noop => match other {
+				.Noop => true
+				_ => false
+			}
+		}
+	}
+}
+
 fun OkStr(t: ^testing.Test, r: String ! EngineIoError, what: String) -> String {
 	match r {
 		.Ok(v) => v

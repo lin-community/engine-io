@@ -17,7 +17,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     env:
-      LIN_VERSION: "0.20.2"
+      LIN_VERSION: "0.21.0"
 
     steps:
       - uses: actions/checkout@v4
@@ -51,7 +51,7 @@ jobs:
         run: lin check --deny-warnings .
 
       - name: Run tests
-        run: lin test --no-cache .
+        run: lin test --no-cache -v .
 
       - name: Run tests (race)
         if: runner.os == 'Linux'
@@ -79,7 +79,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     env:
-      LIN_VERSION: "0.20.2"
+      LIN_VERSION: "0.21.0"
 
     steps:
       - uses: actions/checkout@v4
