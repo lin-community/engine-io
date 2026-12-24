@@ -4,6 +4,7 @@
 
 import std.http
 import std.strings
+import ws
 
 fun HeaderEqualsCI(req: http.Request, name: String, expected: String) -> Bool {
 	match req.Header(name) {
@@ -240,5 +241,100 @@ fun HandleWsOutClosed(var state: HubState, opts: EngineIoOptions, evTx: Sender[E
 		RevertUpgradeToPolling(var state, opts, session, false)
 	} else if HubStateIs(s, .WebSocket) {
 		CloseSessionHub(var state, opts, evTx, session, "transport error", false)
+	}
+}
+
+/// Encodes a text message into a single unmasked RFC 6455 frame and fans it out to WebSocket
+/// sessions via `WsOut.PreEncoded`, while polling sessions receive normal queued packets.
+fun HandleBroadcastText(var state: HubState, opts: EngineIoOptions, evTx: Sender[EngineIoEvent], sessions: List[I64], text: String) {
+	if text.Len() > opts.maxPayloadBytes {
+		var bi: I64 = 0
+		for bi < sessions.Len() {
+			CloseSessionHub(var state, opts, evTx, sessions[bi], "message too large", false)
+			bi += 1
+		}
+		return
+	}
+	let wireText = "4" + text
+	var encoded: ?List[U8] = .None
+	var i: I64 = 0
+	for i < sessions.Len() {
+		let sid = sessions[i]
+		match state.sessions.Get(sid) {
+			.Some(s) => {
+				if HubStateIs(s, .WebSocket) {
+					let frame = match encoded {
+						.Some(f) => f
+						.None => {
+							let dst: List[U8] = []
+							match ws.EncodeServerFrameInto(dst, .Text, wireText.Bytes()) {
+								.Ok(_) => {
+									encoded = .Some(dst)
+									dst
+								}
+								.Err(_) => {
+									i += 1
+									continue
+								}
+							}
+						}
+					}
+					WsOutTry(var state, sid, WsOut.PreEncoded(frame))
+				} else {
+					var sess = s
+					sess.outbox.Push(EngineIoPacket.MessageText(text))
+					state.sessions.Set(sid, sess)
+				}
+			}
+			.None => {}
+		}
+		i += 1
+	}
+}
+
+/// Encodes a binary message into a single unmasked RFC 6455 frame and fans it out to WebSocket
+/// sessions via `WsOut.PreEncoded`, while polling sessions receive normal queued packets.
+fun HandleBroadcastBinary(var state: HubState, opts: EngineIoOptions, evTx: Sender[EngineIoEvent], sessions: List[I64], data: List[U8]) {
+	if data.Len() > opts.maxPayloadBytes {
+		var bi: I64 = 0
+		for bi < sessions.Len() {
+			CloseSessionHub(var state, opts, evTx, sessions[bi], "message too large", false)
+			bi += 1
+		}
+		return
+	}
+	var encoded: ?List[U8] = .None
+	var i: I64 = 0
+	for i < sessions.Len() {
+		let sid = sessions[i]
+		match state.sessions.Get(sid) {
+			.Some(s) => {
+				if HubStateIs(s, .WebSocket) {
+					let frame = match encoded {
+						.Some(f) => f
+						.None => {
+							let dst: List[U8] = []
+							match ws.EncodeServerFrameInto(dst, .Binary, data.AsSlice()) {
+								.Ok(_) => {
+									encoded = .Some(dst)
+									dst
+								}
+								.Err(_) => {
+									i += 1
+									continue
+								}
+							}
+						}
+					}
+					WsOutTry(var state, sid, WsOut.PreEncoded(frame))
+				} else {
+					var sess = s
+					sess.outbox.Push(EngineIoPacket.MessageBinary(data))
+					state.sessions.Set(sid, sess)
+				}
+			}
+			.None => {}
+		}
+		i += 1
 	}
 }

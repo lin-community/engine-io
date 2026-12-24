@@ -1,0 +1,619 @@
+//! Tests for `engine-io@0.1.3` (Spec 51 §5 #7-#10):
+//! - #7: SplitPlain full-duplex push latency & clean teardown (no 10 ms polling wakeup)
+//! - #8: Simultaneous reader/writer close emits `WsOutClosed` strictly once (`--race`)
+//! - #9: `BroadcastText` / `BroadcastBinary` mixed WebSocket (pre-encoded) + polling sessions
+//! - #10: `ListenTls` self-signed Ed25519 loopback (WSS + HTTPS polling) & plaintext rejection
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import std.crypto
+import std.encoding
+import std.io
+import std.net
+import std.strings
+import std.testing
+import std.time
+import std.tls
+import ws
+
+fun DerPush(dst: List[U8], src: Slice[U8]) {
+	dst.AppendSlice(src)
+}
+
+fun DerWrap(tag: U8, body: Slice[U8]) -> List[U8] {
+	let n = body.Len()
+	let out = List[U8].WithCapacity(n + 5)
+	out.Push(tag)
+	if n < 128 {
+		out.Push(n as U8)
+	} else if n < 256 {
+		out.Push(0x81u8)
+		out.Push(n as U8)
+	} else {
+		out.Push(0x82u8)
+		out.Push((n >> 8 & 0xFF) as U8)
+		out.Push((n & 0xFF) as U8)
+	}
+	DerPush(out, body)
+	out
+}
+
+fun EncodePemCert(der: Slice[U8]) -> String {
+	let b64 = encoding.Base64Encode(der)
+	let sb = StringBuilder.WithCapacity(b64.Len() + 80)
+	sb.Append("-----BEGIN CERTIFICATE-----\n")
+	var off: I64 = 0
+	for off < b64.Len() {
+		let end = if off + 64 < b64.Len() { off + 64 } else { b64.Len() }
+		sb.Append(b64[off..end])
+		sb.Append("\n")
+		off = end
+	}
+	sb.Append("-----END CERTIFICATE-----\n")
+	sb.Build()
+}
+
+/// Builds a self-signed Ed25519 X.509 v3 cert for `localhost` / `127.0.0.1` (valid 2020..2035).
+fun BuildSelfSignedTlsTestCert() -> struct(tls.TlsServerConfig, List[U8], String) {
+	var seed: Array[U8, 32] = Array.Zero()
+	seed[0] = 0x13u8
+	seed[1] = 0x37u8
+	seed[31] = 0x42u8
+	let pubKey = crypto.Ed25519PublicKey(seed)
+	let ver = DerWrap(0xA0u8, DerWrap(0x02u8, b"\x02").AsSlice())
+	let serial = DerWrap(0x02u8, b"\x01")
+	let edAlg = DerWrap(0x30u8, DerWrap(0x06u8, b"\x2b\x65\x70").AsSlice())
+	let cnAtv = List[U8].WithCapacity(24)
+	DerPush(cnAtv, DerWrap(0x06u8, b"\x55\x04\x03").AsSlice())
+	DerPush(cnAtv, DerWrap(0x0Cu8, b"localhost").AsSlice())
+	let name = DerWrap(0x30u8, DerWrap(0x31u8, DerWrap(0x30u8, cnAtv.AsSlice()).AsSlice()).AsSlice())
+	let valBody = List[U8].WithCapacity(32)
+	DerPush(valBody, DerWrap(0x17u8, b"200101000000Z").AsSlice())
+	DerPush(valBody, DerWrap(0x17u8, b"350101000000Z").AsSlice())
+	let validity = DerWrap(0x30u8, valBody.AsSlice())
+	let pkBits = List[U8].WithCapacity(33)
+	pkBits.Push(0u8)
+	DerPush(pkBits, pubKey.AsSlice())
+	let spkiBody = List[U8].WithCapacity(48)
+	DerPush(spkiBody, edAlg.AsSlice())
+	DerPush(spkiBody, DerWrap(0x03u8, pkBits.AsSlice()).AsSlice())
+	let spki = DerWrap(0x30u8, spkiBody.AsSlice())
+	let bcExtBody = List[U8].WithCapacity(24)
+	DerPush(bcExtBody, DerWrap(0x06u8, b"\x55\x1d\x13").AsSlice())
+	DerPush(bcExtBody, DerWrap(0x04u8, DerWrap(0x30u8, DerWrap(0x01u8, b"\xff").AsSlice()).AsSlice()).AsSlice())
+	let bcExt = DerWrap(0x30u8, bcExtBody.AsSlice())
+	let sanNames = List[U8].WithCapacity(24)
+	DerPush(sanNames, DerWrap(0x82u8, b"localhost").AsSlice())
+	DerPush(sanNames, DerWrap(0x87u8, b"\x7f\x00\x00\x01").AsSlice())
+	let sanExtBody = List[U8].WithCapacity(40)
+	DerPush(sanExtBody, DerWrap(0x06u8, b"\x55\x1d\x11").AsSlice())
+	DerPush(sanExtBody, DerWrap(0x04u8, DerWrap(0x30u8, sanNames.AsSlice()).AsSlice()).AsSlice())
+	let sanExt = DerWrap(0x30u8, sanExtBody.AsSlice())
+	let extsList = List[U8].WithCapacity(72)
+	DerPush(extsList, bcExt.AsSlice())
+	DerPush(extsList, sanExt.AsSlice())
+	let exts = DerWrap(0xA3u8, DerWrap(0x30u8, extsList.AsSlice()).AsSlice())
+	let tbsBody = List[U8].WithCapacity(256)
+	DerPush(tbsBody, ver.AsSlice())
+	DerPush(tbsBody, serial.AsSlice())
+	DerPush(tbsBody, edAlg.AsSlice())
+	DerPush(tbsBody, name.AsSlice())
+	DerPush(tbsBody, validity.AsSlice())
+	DerPush(tbsBody, name.AsSlice())
+	DerPush(tbsBody, spki.AsSlice())
+	DerPush(tbsBody, exts.AsSlice())
+	let tbs = DerWrap(0x30u8, tbsBody.AsSlice())
+	let sig = crypto.Ed25519Sign(seed, tbs.AsSlice())
+	let sigBits = List[U8].WithCapacity(65)
+	sigBits.Push(0u8)
+	DerPush(sigBits, sig.AsSlice())
+	let certBody = List[U8].WithCapacity(tbs.Len() + 96)
+	DerPush(certBody, tbs.AsSlice())
+	DerPush(certBody, edAlg.AsSlice())
+	DerPush(certBody, DerWrap(0x03u8, sigBits.AsSlice()).AsSlice())
+	let certDer = DerWrap(0x30u8, certBody.AsSlice())
+	let certPem = EncodePemCert(certDer.AsSlice())
+	let cfg = tls.TlsServerConfig{
+		certChainDer: [certDer]
+		privateKey: .Some(crypto.PrivateKey.Ed25519(seed))
+		alpn: ["http/1.1"]
+	}
+	.(cfg, certDer, certPem)
+}
+
+fun RawHttpsGet(port: I64, path: String, rootCertDer: List[U8]) -> struct(I64, String) {
+	let addr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), port as U16)
+	let tcp = match net.TcpStream.Connect(addr) {
+		.Ok(s) => s
+		.Err(_) => return .(0, "")
+	}
+	let rootCert = match crypto.X509Cert.ParseDer(rootCertDer.AsSlice()) {
+		.Ok(c) => c
+		.Err(_) => {
+			var t = tcp
+			t.Close()
+			return .(0, "")
+		}
+	}
+	let cfg = tls.TlsConfig{
+		serverName: "127.0.0.1"
+		alpn: ["http/1.1"]
+		customRoots: [rootCert]
+		insecureSkipVerify: false
+	}
+	var ts = match tls.TlsStream.ConnectWith(tcp, cfg) {
+		.Ok(s) => s
+		.Err(_) => return .(0, "")
+	}
+	ts.SetReadTimeout(time.Duration.FromMillis(5000))
+	let req = "GET " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+	let reqBytes = req.Bytes()
+	var off: I64 = 0
+	for off < reqBytes.Len() {
+		match ts.Write(reqBytes[off..reqBytes.Len()]) {
+			.Ok(n) => {
+				if n <= 0 { break }
+				off += n
+			}
+			.Err(_) => break
+		}
+	}
+	let buf: List[U8] = []
+	for {
+		match ts.Read(buf, 4096) {
+			.Ok(n) => {
+				if n == 0 { break }
+			}
+			.Err(_) => break
+		}
+	}
+	ts.Close()
+	if buf.Len() == 0 { return .(0, "") }
+	let parsed = ParseHttpResponseRaw(String.FromBytes(buf.AsSlice()))
+	.(parsed.0, parsed.2)
+}
+
+fun AssertBytesEqual(t: ^testing.Test, got: List[U8], want: List[U8], label: String) {
+	if got.Len() != want.Len() {
+		t.Fail(label + ": byte length mismatch")
+		return
+	}
+	var i: I64 = 0
+	for i < got.Len() {
+		if got[i] != want[i] {
+			t.Fail(label + ": byte mismatch at index " + i.ToString())
+			return
+		}
+		i += 1
+	}
+}
+
+fun WaitConnectedSession(t: ^testing.Test, evRx: Receiver[EngineIoEvent], label: String) -> I64 {
+	var tries: I64 = 0
+	for tries < 20 {
+		match evRx.RecvTimeoutMs(1000) {
+			.Ok(.Connected{ session; sid: _; transport: _ }) => return session
+			.Ok(_) => {}
+			.Empty => {
+				t.Fail(label + ": timed out waiting for Connected")
+				return -1
+			}
+			.Closed => {
+				t.Fail(label + ": event channel closed")
+				return -1
+			}
+		}
+		tries += 1
+	}
+	t.Fail(label + ": exceeded retry limit waiting for Connected")
+	-1
+}
+
+fun ExtractSidFromOpen(openText: String) -> String {
+	if !openText.StartsWith("0") { return "" }
+	let key = "\"sid\":\""
+	let idx = openText.IndexOf(key) ?? -1
+	if idx < 0 { return "" }
+	let start = idx + key.Len()
+	let rest = openText.Slice(start, openText.Len())
+	let end = rest.IndexOf("\"") ?? -1
+	if end < 0 { return "" }
+	rest.Slice(0, end)
+}
+
+@Test
+fun TestWsDualCoroutinePushLatencyAndCleanExit(t: ^testing.Test) {
+	var opts = EngineIoOptions.Default()
+	opts.pingIntervalMs = 30000
+	opts.pingTimeoutMs = 30000
+	let started = StartTestServer(opts)
+	let server = started.0
+	let port = started.1
+	defer {
+		server.Close()
+	}
+
+	let url = "ws://127.0.0.1:" + port.ToString() + "/socket.io/?EIO=4&transport=websocket"
+	var client = match ws.Connect(url) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("ws.Connect failed: " + e)
+			return
+		}
+	}
+	client.SetReadTimeoutMs(3000)
+	match client.ReadEvent() {
+		.Ok(.Text(open)) => t.Assert(open.StartsWith("0{\"sid\":"), "expected open packet, got: " + open)
+		_ => {
+			t.Fail("failed to read open packet")
+			client.Shutdown()
+			return
+		}
+	}
+	let evRx = server.Events()
+	let session = WaitConnectedSession(t, evRx, "latency")
+	if session < 0 {
+		client.Shutdown()
+		return
+	}
+
+	let cmdTx = server.Commands()
+	let rounds: I64 = 10
+	var totalMs: I64 = 0
+	var i: I64 = 0
+	for i < rounds {
+		let msg = "push-" + i.ToString()
+		let t0 = time.Instant.Now()
+		_ = cmdTx <- EngineIoCommand.SendText{ session: session; text: msg }
+		match client.ReadEvent() {
+			.Ok(.Text(got)) => {
+				let elapsedMs = t0.Elapsed().AsMillis()
+				totalMs += elapsedMs
+				t.Equal(got, "4" + msg)
+			}
+			.Ok(_) => t.Fail("unexpected non-text event")
+			.Err(e) => {
+				t.Fail("ReadEvent failed: " + e)
+				break
+			}
+		}
+		i += 1
+	}
+	let avgMs = totalMs / rounds
+	t.Assert(avgMs < 20, "expected avg push latency < 20 ms, got " + avgMs.ToString() + " ms")
+
+	_ = client.Close(1000, "done")
+	var sawDisc = false
+	var tries: I64 = 0
+	for tries < 10 {
+		match evRx.RecvTimeoutMs(1000) {
+			.Ok(.Disconnected{ session: s; reason: _ }) => {
+				if s == session {
+					sawDisc = true
+					break
+				}
+			}
+			.Ok(_) => {}
+			_ => break
+		}
+		tries += 1
+	}
+	t.Assert(sawDisc, "expected Disconnected event on clean WS close")
+}
+
+@Test
+fun TestWsSimultaneousCloseEmitsWsOutClosedOnceRace(t: ^testing.Test) {
+	// Part A: 8 goroutines racing directly on WsExitFlag across 200 rounds.
+	var r: I64 = 0
+	for r < 200 {
+		let hubCh = Channel[HubMsg].New(64)
+		let hubPair = hubCh.Split()
+		let hubTx = hubPair.0
+		let hubRx = hubPair.1
+		let flag = NewWsExitFlag()
+		let tasks: List[Task[Bool]] = []
+		var w: I64 = 0
+		for w < 8 {
+			let f = flag
+			let tx = hubTx
+			tasks.Push(spawn { EmitWsOutClosedOnce(f, tx, 42) })
+			w += 1
+		}
+		var wonCount: I64 = 0
+		var j: I64 = 0
+		for j < tasks.Len() {
+			if tasks[j].Join() {
+				wonCount += 1
+			}
+			j += 1
+		}
+		t.Equal(wonCount, 1)
+		var msgCount: I64 = 0
+		for true {
+			match hubRx.TryRecv() {
+				.Ok(.WsOutClosed{ session }) => {
+					t.Equal(session, 42)
+					msgCount += 1
+				}
+				.Ok(_) => {}
+				.Empty => break
+				.Closed => break
+			}
+		}
+		t.Equal(msgCount, 1)
+		r += 1
+	}
+
+	// Part B: live RunWsTask simultaneous reader shutdown + writer Close across 8 iterations.
+	var iter: I64 = 0
+	for iter < 8 {
+		var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+			.Ok(l) => l
+			.Err(e) => {
+				t.Fail("listener failed: " + e.ToString())
+				return
+			}
+		}
+		let port = listener.Port() as I64
+		let hubCh = Channel[HubMsg].New(64)
+		let hubPair = hubCh.Split()
+		let hubTx = hubPair.0
+		let hubRx = hubPair.1
+		let outCh = Channel[WsOut].New(16)
+		let outPair = outCh.Split()
+		let outTx = outPair.0
+		let outRx = outPair.1
+		let srvTask = spawn {
+			let tcp = match listener.Accept() {
+				.Ok(s) => s
+				.Err(e) => return "accept err: " + e.ToString()
+			}
+			var wsConn = match ws.AcceptStream(tcp) {
+				.Ok(c) => c
+				.Err(e) => return "accept ws err: " + e
+			}
+			RunWsTask(var wsConn, 7, hubTx, outRx)
+			"ok"
+		}
+		let url = "ws://127.0.0.1:" + port.ToString() + "/socket.io/?EIO=4&transport=websocket"
+		var client = match ws.Connect(url) {
+			.Ok(c) => c
+			.Err(e) => {
+				t.Fail("ws.Connect failed: " + e)
+				listener.Close()
+				return
+			}
+		}
+		// Trigger simultaneous close from both writer side and peer side.
+		let wClose = spawn {
+			_ = outTx.TrySend(WsOut.Close)
+		}
+		let pClose = spawn {
+			var cc = client
+			cc.Shutdown()
+		}
+		_ = wClose.Join()
+		_ = pClose.Join()
+		t.Equal(srvTask.Join(), "ok")
+		listener.Close()
+
+		var wsOutClosedCount: I64 = 0
+		for true {
+			match hubRx.TryRecv() {
+				.Ok(.WsOutClosed{ session }) => {
+					t.Equal(session, 7)
+					wsOutClosedCount += 1
+				}
+				.Ok(_) => {}
+				.Empty => break
+				.Closed => break
+			}
+		}
+		t.Equal(wsOutClosedCount, 1)
+		iter += 1
+	}
+}
+
+@Test
+fun TestBroadcastTextAndBinaryMixedWsAndPolling(t: ^testing.Test) {
+	var opts = EngineIoOptions.Default()
+	opts.pingIntervalMs = 30000
+	opts.pingTimeoutMs = 30000
+	opts.pollingHoldMs = 1500
+	let started = StartTestServer(opts)
+	let server = started.0
+	let port = started.1
+	defer {
+		server.Close()
+	}
+	let evRx = server.Events()
+
+	let url = "ws://127.0.0.1:" + port.ToString() + "/socket.io/?EIO=4&transport=websocket"
+	var ws1 = match ws.Connect(url) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("ws1 connect failed: " + e)
+			return
+		}
+	}
+	ws1.SetReadTimeoutMs(3000)
+	_ = ws1.ReadEvent()
+	let s1 = WaitConnectedSession(t, evRx, "ws1")
+
+	var ws2 = match ws.Connect(url) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("ws2 connect failed: " + e)
+			ws1.Shutdown()
+			return
+		}
+	}
+	ws2.SetReadTimeoutMs(3000)
+	_ = ws2.ReadEvent()
+	let s2 = WaitConnectedSession(t, evRx, "ws2")
+
+	let openResp = RawHttp(port, "GET", "/socket.io/?EIO=4&transport=polling", "")
+	t.Equal(openResp.0, 200)
+	let pollSid = ExtractSidFromOpen(openResp.2)
+	t.Assert(pollSid.Len() == 20, "expected 20-char polling sid, got: " + pollSid)
+	let s3 = WaitConnectedSession(t, evRx, "poll1")
+
+	let targets: List[I64] = [s1, s2, s3]
+	let cmdTx = server.Commands()
+
+	// Broadcast text across 2 WS + 1 polling session.
+	_ = cmdTx <- EngineIoCommand.BroadcastText{ sessions: targets; text: "hello-broadcast" }
+	match ws1.ReadEvent() {
+		.Ok(.Text(m)) => t.Equal(m, "4hello-broadcast")
+		_ => t.Fail("ws1 did not receive broadcast text")
+	}
+	match ws2.ReadEvent() {
+		.Ok(.Text(m)) => t.Equal(m, "4hello-broadcast")
+		_ => t.Fail("ws2 did not receive broadcast text")
+	}
+	let pollText = RawHttp(port, "GET", "/socket.io/?EIO=4&transport=polling&sid=" + pollSid, "")
+	t.Equal(pollText.0, 200)
+	t.Equal(pollText.2, "4hello-broadcast")
+
+	// Broadcast binary across 2 WS + 1 polling session.
+	let payload: List[U8] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8, 0x01u8]
+	_ = cmdTx <- EngineIoCommand.BroadcastBinary{ sessions: targets; data: payload }
+	match ws1.ReadEvent() {
+		.Ok(.Binary(b)) => AssertBytesEqual(t, b, payload, "ws1 binary broadcast")
+		_ => t.Fail("ws1 did not receive broadcast binary")
+	}
+	match ws2.ReadEvent() {
+		.Ok(.Binary(b)) => AssertBytesEqual(t, b, payload, "ws2 binary broadcast")
+		_ => t.Fail("ws2 did not receive broadcast binary")
+	}
+	let pollBin = RawHttp(port, "GET", "/socket.io/?EIO=4&transport=polling&sid=" + pollSid, "")
+	t.Equal(pollBin.0, 200)
+	match DecodePollingPayload(pollBin.2) {
+		.Ok(pkts) => {
+			t.Equal(pkts.Len(), 1)
+			match pkts[0] {
+				.MessageBinary(b) => AssertBytesEqual(t, b, payload, "polling binary broadcast")
+				_ => t.Fail("expected MessageBinary in polling response")
+			}
+		}
+		.Err(e) => t.Fail("DecodePollingPayload failed: " + e.ToString())
+	}
+
+	ws1.Shutdown()
+	ws2.Shutdown()
+}
+
+@Test
+fun TestListenTlsSelfSignedLoopbackAndPlaintextReject(t: ^testing.Test) {
+	let certTriple = BuildSelfSignedTlsTestCert()
+	let srvCfg = certTriple.0
+	let certDer = certTriple.1
+	let certPem = certTriple.2
+
+	var opts = EngineIoOptions.Default()
+	opts.pingIntervalMs = 30000
+	opts.pingTimeoutMs = 30000
+	var server = match EngineIoServer.New(opts) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("EngineIoServer.New failed: " + e.ToString())
+			return
+		}
+	}
+	match server.ListenTls("127.0.0.1", 0, srvCfg) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("ListenTls failed: " + e.ToString())
+			return
+		}
+	}
+	match server.Start() {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("Start failed: " + e.ToString())
+			return
+		}
+	}
+	let port = server.Port()
+	defer {
+		server.Close()
+	}
+
+	// 1. Plaintext HTTP client connecting to TLS port must be cleanly rejected without crashing server.
+	let plainResp = RawHttp(port, "GET", "/socket.io/?EIO=4&transport=polling", "")
+	t.Assert(plainResp.0 != 200, "plaintext client must not get HTTP 200 from TLS port")
+
+	// 2. Valid HTTPS polling handshake succeeds.
+	let httpsOpen = RawHttpsGet(port, "/socket.io/?EIO=4&transport=polling", certDer)
+	t.Equal(httpsOpen.0, 200)
+	t.Assert(httpsOpen.1.StartsWith("0{\"sid\":"), "expected HTTPS polling open packet, got: " + httpsOpen.1)
+
+	// 3. Valid WSS client connects, exchanges text + binary messages, and closes cleanly.
+	let wssUrl = "wss://127.0.0.1:" + port.ToString() + "/socket.io/?EIO=4&transport=websocket"
+	let cOpts = ws.ConnectOptions{ rootCaPem: certPem; serverName: "127.0.0.1"; readTimeoutMs: 3000 }
+	var client = match ws.ConnectWithOptions(wssUrl, cOpts) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("wss ConnectWithOptions failed: " + e)
+			return
+		}
+	}
+	match client.ReadEvent() {
+		.Ok(.Text(open)) => t.Assert(open.StartsWith("0{\"sid\":"), "expected WSS open packet, got: " + open)
+		_ => {
+			t.Fail("failed to read WSS open packet")
+			client.Shutdown()
+			return
+		}
+	}
+	let evRx = server.Events()
+	var wssSession: I64 = -1
+	var tries: I64 = 0
+	for tries < 10 {
+		match evRx.RecvTimeoutMs(1000) {
+			.Ok(.Connected{ session; sid: _; transport: .WebSocket }) => {
+				wssSession = session
+				break
+			}
+			.Ok(_) => {}
+			_ => break
+		}
+		tries += 1
+	}
+	t.Assert(wssSession > 0, "expected Connected WebSocket event over TLS")
+
+	_ = client.SendText("4tls-ping")
+	var gotText = false
+	tries = 0
+	for tries < 10 {
+		match evRx.RecvTimeoutMs(1000) {
+			.Ok(.MessageText{ session; text }) => {
+				if session == wssSession {
+					t.Equal(text, "tls-ping")
+					gotText = true
+					break
+				}
+			}
+			.Ok(_) => {}
+			_ => break
+		}
+		tries += 1
+	}
+	t.Assert(gotText, "expected server to receive tls-ping over WSS")
+
+	let cmdTx = server.Commands()
+	_ = cmdTx <- EngineIoCommand.SendText{ session: wssSession; text: "tls-pong" }
+	match client.ReadEvent() {
+		.Ok(.Text(m)) => t.Equal(m, "4tls-pong")
+		_ => t.Fail("expected client to receive 4tls-pong over WSS")
+	}
+
+	let binPayload: List[U8] = [0x01u8, 0x02u8, 0xFEu8, 0xFFu8]
+	_ = cmdTx <- EngineIoCommand.BroadcastBinary{ sessions: [wssSession]; data: binPayload }
+	match client.ReadEvent() {
+		.Ok(.Binary(b)) => AssertBytesEqual(t, b, binPayload, "wss broadcast binary")
+		_ => t.Fail("expected client to receive broadcast binary over WSS")
+	}
+
+	_ = client.Close(1000, "tls done")
+}

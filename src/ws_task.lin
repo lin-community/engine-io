@@ -1,31 +1,135 @@
-//! Per-WebSocket-connection task: 10 ms poll read loop forwarding inbound events to the hub
-//! and draining the hub's outbound `WsOut` channel onto the connection.
+//! Per-WebSocket-connection task:
+//! - Plain TCP sessions split via `ws.Conn.SplitPlain()` into true blocking full-duplex reader + writer
+//!   coroutines (zero 10 ms idle polling wakeups).
+//! - TLS sessions stay in a single-owner protected loop because `std.tls.TlsStream.{Read,Write}`
+//!   both mutate `TlsStream` state.
+//! - `core.atomic.Bool` guarantees `HubMsg.WsOutClosed` is emitted strictly once per session.
 
 @file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
 
+import core.atomic
 import std.http
-import std.net
+import std.io
+import std.time
+import std.tls
 import ws
+
+const TLS_WS_COMPACT_THRESHOLD_BYTES: I64 = 65536
+const TLS_WS_RECV_CHUNK_BYTES: I64 = 32768
+
+struct WsExitFlag {
+	sent: atomic.Bool
+}
+
+fun NewWsExitFlag() -> ^WsExitFlag {
+	box WsExitFlag{ sent: atomic.Bool.New(false) }
+}
+
+fun EmitWsOutClosedOnce(flag: ^WsExitFlag, hubTx: Sender[HubMsg], session: I64) -> Bool {
+	if flag.sent.Swap(true) { return false }
+	_ = hubTx.TrySend(HubMsg.WsOutClosed{ session: session })
+	true
+}
 
 fun SendWsInbound(hubTx: Sender[HubMsg], session: I64, msg: WsInbound) {
 	_ = hubTx <- HubMsg.WsInbound{ session: session; msg: msg }
 }
 
-pub fun RunWsTask(var conn: ws.Conn, session: I64, hubTx: Sender[HubMsg], outRx: Receiver[WsOut]) -> Unit {
+fun SendWsInboundClosedNonBlocking(hubTx: Sender[HubMsg], session: I64, reason: String) {
+	_ = hubTx.TrySend(HubMsg.WsInbound{ session: session; msg: WsInbound.Closed(reason) })
+}
+
+fun RunWsTaskSplitPlain(var conn: ws.Conn, writer: ws.ConnWriter, session: I64, hubTx: Sender[HubMsg], outRx: Receiver[WsOut]) -> Unit {
+	conn.SetReadTimeoutMs(0)
+	let exitFlag = NewWsExitFlag()
+	let readerConn = conn
+	let readerTask = spawn {
+		var rc = readerConn
+		var closedReason = "transport error"
+		for {
+			match rc.ReadEvent() {
+				.Ok(ev) => {
+					match ev {
+						.Text(s) => SendWsInbound(hubTx, session, WsInbound.Text(s))
+						.Binary(b) => SendWsInbound(hubTx, session, WsInbound.Binary(b))
+						.Close(_, _) => {
+							closedReason = "client close"
+							break
+						}
+						.Ping(_) => {}
+						.Pong(_) => {}
+					}
+				}
+				.Err(_) => {
+					closedReason = "transport error"
+					break
+				}
+			}
+		}
+		SendWsInboundClosedNonBlocking(hubTx, session, closedReason)
+		writer.Shutdown()
+		_ = EmitWsOutClosedOnce(exitFlag, hubTx, session)
+	}
+	var wRunning = true
+	for wRunning {
+		match <-outRx {
+			.Some(out) => {
+				match out {
+					.Text(text) => {
+						match writer.SendText(text) {
+							.Ok(_) => {}
+							.Err(_) => {
+								SendWsInboundClosedNonBlocking(hubTx, session, "transport error")
+								wRunning = false
+							}
+						}
+					}
+					.Binary(data) => {
+						match writer.SendBinary(data) {
+							.Ok(_) => {}
+							.Err(_) => {
+								SendWsInboundClosedNonBlocking(hubTx, session, "transport error")
+								wRunning = false
+							}
+						}
+					}
+					.PreEncoded(frame) => {
+						match writer.SendPreEncoded(frame.AsSlice()) {
+							.Ok(_) => {}
+							.Err(_) => {
+								SendWsInboundClosedNonBlocking(hubTx, session, "transport error")
+								wRunning = false
+							}
+						}
+					}
+					.Close => {
+						_ = writer.Close(1000, "server close")
+						wRunning = false
+					}
+				}
+			}
+			.None => {
+				wRunning = false
+			}
+		}
+	}
+	writer.Shutdown()
+	_ = EmitWsOutClosedOnce(exitFlag, hubTx, session)
+	_ = readerTask.Join()
+}
+
+fun RunWsTaskSingleOwner(var conn: ws.Conn, session: I64, hubTx: Sender[HubMsg], outRx: Receiver[WsOut]) -> Unit {
+	let exitFlag = NewWsExitFlag()
 	conn.SetReadTimeoutMs(10)
 	var running = true
 	for running {
 		match conn.ReadEvent() {
 			.Ok(ev) => {
 				match ev {
-					.Text(s) => {
-						SendWsInbound(hubTx, session, WsInbound.Text(s))
-					}
-					.Binary(b) => {
-						SendWsInbound(hubTx, session, WsInbound.Binary(b))
-					}
+					.Text(s) => SendWsInbound(hubTx, session, WsInbound.Text(s))
+					.Binary(b) => SendWsInbound(hubTx, session, WsInbound.Binary(b))
 					.Close(_, _) => {
-						SendWsInbound(hubTx, session, WsInbound.Closed("client close"))
+						SendWsInboundClosedNonBlocking(hubTx, session, "client close")
 						running = false
 					}
 					.Ping(_) => {}
@@ -34,7 +138,7 @@ pub fun RunWsTask(var conn: ws.Conn, session: I64, hubTx: Sender[HubMsg], outRx:
 			}
 			.Err(e) => {
 				if e != ws.ERR_READ_TIMEOUT {
-					SendWsInbound(hubTx, session, WsInbound.Closed("transport error"))
+					SendWsInboundClosedNonBlocking(hubTx, session, "transport error")
 					running = false
 				}
 			}
@@ -48,7 +152,7 @@ pub fun RunWsTask(var conn: ws.Conn, session: I64, hubTx: Sender[HubMsg], outRx:
 								match conn.SendText(text) {
 									.Ok(_) => {}
 									.Err(_) => {
-										SendWsInbound(hubTx, session, WsInbound.Closed("transport error"))
+										SendWsInboundClosedNonBlocking(hubTx, session, "transport error")
 										running = false
 									}
 								}
@@ -57,7 +161,16 @@ pub fun RunWsTask(var conn: ws.Conn, session: I64, hubTx: Sender[HubMsg], outRx:
 								match conn.SendBinary(data) {
 									.Ok(_) => {}
 									.Err(_) => {
-										SendWsInbound(hubTx, session, WsInbound.Closed("transport error"))
+										SendWsInboundClosedNonBlocking(hubTx, session, "transport error")
+										running = false
+									}
+								}
+							}
+							.PreEncoded(frame) => {
+								match conn.SendPreEncodedBytes(frame) {
+									.Ok(_) => {}
+									.Err(_) => {
+										SendWsInboundClosedNonBlocking(hubTx, session, "transport error")
 										running = false
 									}
 								}
@@ -79,5 +192,220 @@ pub fun RunWsTask(var conn: ws.Conn, session: I64, hubTx: Sender[HubMsg], outRx:
 		}
 	}
 	conn.Shutdown()
-	_ = hubTx.TrySend(HubMsg.WsOutClosed{ session: session })
+	_ = EmitWsOutClosedOnce(exitFlag, hubTx, session)
+}
+
+/// Runs a WebSocket session task: Plain TCP uses `SplitPlain()` blocking full-duplex coroutines;
+/// non-plain connections fall back to a single-owner loop for `--race` safety.
+pub fun RunWsTask(var conn: ws.Conn, session: I64, hubTx: Sender[HubMsg], outRx: Receiver[WsOut]) -> Unit {
+	match conn.SplitPlain() {
+		.Ok(writer) => RunWsTaskSplitPlain(var conn, writer, session, hubTx, outRx)
+		.Err(_) => RunWsTaskSingleOwner(var conn, session, hubTx, outRx)
+	}
+}
+
+fun WriteAllTls(var stream: tls.TlsStream, data: Slice[U8]) -> Unit ! io.IoError {
+	let total = data.Len()
+	var off: I64 = 0
+	for off < total {
+		let n = match stream.Write(data[off..total]) {
+			.Ok(c) => c
+			.Err(e) => return .Err(e)
+		}
+		if n <= 0 {
+			return .Err(io.IoError.New(.WriteZero, "ws: TLS stream closed during write"))
+		}
+		off += n
+	}
+	.Ok(.())
+}
+
+fun SendTlsServerFrame(var stream: tls.TlsStream, opcode: ws.Opcode, payload: Slice[U8]) -> Unit ! String {
+	let dst: List[U8] = []
+	try ws.EncodeServerFrameInto(dst, opcode, payload)
+	match WriteAllTls(var stream, dst.AsSlice()) {
+		.Ok(_) => .Ok(.())
+		.Err(e) => .Err(e.ToString())
+	}
+}
+
+fun CompactTlsReadBuf(readBuf: List[U8], readPos: I64) -> struct(List[U8], I64) {
+	if readPos <= 0 { return .(readBuf, readPos) }
+	let total = readBuf.Len()
+	if readPos >= total {
+		readBuf.Clear()
+		return .(readBuf, 0)
+	}
+	if readPos >= TLS_WS_COMPACT_THRESHOLD_BYTES || readPos * 2 >= total {
+		let next: List[U8] = List[U8].WithCapacity(total - readPos)
+		next.AppendSlice(readBuf[readPos..total])
+		return .(next, 0)
+	}
+	.(readBuf, readPos)
+}
+
+fun DrainTlsWsOut(var stream: tls.TlsStream, session: I64, hubTx: Sender[HubMsg], outRx: Receiver[WsOut]) -> Bool {
+	for true {
+		match outRx.TryRecv() {
+			.Ok(out) => {
+				match out {
+					.Text(text) => {
+						if !text.IsValidUtf8() {
+							SendWsInboundClosedNonBlocking(hubTx, session, "transport error")
+							return false
+						}
+						match SendTlsServerFrame(var stream, .Text, text.Bytes()) {
+							.Ok(_) => {}
+							.Err(_) => {
+								SendWsInboundClosedNonBlocking(hubTx, session, "transport error")
+								return false
+							}
+						}
+					}
+					.Binary(data) => {
+						match SendTlsServerFrame(var stream, .Binary, data.AsSlice()) {
+							.Ok(_) => {}
+							.Err(_) => {
+								SendWsInboundClosedNonBlocking(hubTx, session, "transport error")
+								return false
+							}
+						}
+					}
+					.PreEncoded(frame) => {
+						if frame.Len() > 0 {
+							match WriteAllTls(var stream, frame.AsSlice()) {
+								.Ok(_) => {}
+								.Err(_) => {
+									SendWsInboundClosedNonBlocking(hubTx, session, "transport error")
+									return false
+								}
+							}
+						}
+					}
+					.Close => {
+						let payload = ws.BuildCloseReplyPayload(ws.CloseCode.NORMAL_CLOSURE)
+						_ = SendTlsServerFrame(var stream, .Close, payload.AsSlice())
+						return false
+					}
+				}
+			}
+			.Empty => return true
+			.Closed => return false
+		}
+	}
+	true
+}
+
+/// Runs a TLS-backed WebSocket session in a single-owner protected loop (`TlsStream` is never
+/// shared concurrently across coroutines).
+pub fun RunWsTlsTask(var stream: tls.TlsStream, req: http.Request, leftover: List[U8], maxFrameBytes: I64, session: I64, hubTx: Sender[HubMsg], outRx: Receiver[WsOut]) -> Unit {
+	let exitFlag = NewWsExitFlag()
+	let respWire = match ws.UpgradeRequest(req) {
+		.Ok(w) => w
+		.Err(_) => {
+			_ = WriteAllTls(var stream, "HTTP/1.1 400 Bad Request\r\nSec-WebSocket-Version: 13\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".Bytes())
+			stream.Close()
+			SendWsInboundClosedNonBlocking(hubTx, session, "handshake failed")
+			_ = EmitWsOutClosedOnce(exitFlag, hubTx, session)
+			return
+		}
+	}
+	match WriteAllTls(var stream, respWire.Bytes()) {
+		.Ok(_) => {}
+		.Err(_) => {
+			stream.Close()
+			SendWsInboundClosedNonBlocking(hubTx, session, "handshake failed")
+			_ = EmitWsOutClosedOnce(exitFlag, hubTx, session)
+			return
+		}
+	}
+	stream.SetReadTimeout(time.Duration.FromMillis(10))
+	var readBuf = leftover
+	var readPos: I64 = 0
+	var assembler = ws.Assembler.WithMaxBytes(maxFrameBytes)
+	var running = true
+	for running {
+		let decoded = match ws.DecodeFrameAt(readBuf, readPos, true, maxFrameBytes) {
+			.Ok(v) => v
+			.Err(e) => {
+				let code = if e.Contains("UTF-8") {
+					ws.CloseCode.INVALID_PAYLOAD
+				} else if e.Contains("max") {
+					ws.CloseCode.MESSAGE_TOO_BIG
+				} else {
+					ws.CloseCode.PROTOCOL_ERROR
+				}
+				let payload = ws.BuildCloseReplyPayload(code)
+				_ = SendTlsServerFrame(var stream, .Close, payload.AsSlice())
+				SendWsInboundClosedNonBlocking(hubTx, session, "transport error")
+				running = false
+				.None
+			}
+		}
+		if running {
+			match decoded {
+				.Some(pair) => {
+					readPos = pair.1
+					let c = CompactTlsReadBuf(readBuf, readPos)
+					readBuf = c.0
+					readPos = c.1
+					match assembler.Feed(pair.0) {
+						.Ok(.Some(ev)) => {
+							match ev {
+								.Text(s) => SendWsInbound(hubTx, session, WsInbound.Text(s))
+								.Binary(b) => SendWsInbound(hubTx, session, WsInbound.Binary(b))
+								.Ping(data) => {
+									match SendTlsServerFrame(var stream, .Pong, data.AsSlice()) {
+										.Ok(_) => {}
+										.Err(_) => {
+											SendWsInboundClosedNonBlocking(hubTx, session, "transport error")
+											running = false
+										}
+									}
+								}
+								.Pong(_) => {}
+								.Close(code, _) => {
+									let reply = ws.BuildCloseReplyPayload(code)
+									_ = SendTlsServerFrame(var stream, .Close, reply.AsSlice())
+									SendWsInboundClosedNonBlocking(hubTx, session, "client close")
+									running = false
+								}
+							}
+						}
+						.Ok(.None) => {}
+						.Err(_) => {
+							let payload = ws.BuildCloseReplyPayload(ws.CloseCode.PROTOCOL_ERROR)
+							_ = SendTlsServerFrame(var stream, .Close, payload.AsSlice())
+							SendWsInboundClosedNonBlocking(hubTx, session, "transport error")
+							running = false
+						}
+					}
+				}
+				.None => {
+					let c = CompactTlsReadBuf(readBuf, readPos)
+					readBuf = c.0
+					readPos = c.1
+					match stream.Read(readBuf, TLS_WS_RECV_CHUNK_BYTES) {
+						.Ok(n) => {
+							if n == 0 {
+								SendWsInboundClosedNonBlocking(hubTx, session, "transport error")
+								running = false
+							}
+						}
+						.Err(e) => {
+							if e.kind != .TimedOut {
+								SendWsInboundClosedNonBlocking(hubTx, session, "transport error")
+								running = false
+							}
+						}
+					}
+				}
+			}
+		}
+		if running {
+			running = DrainTlsWsOut(var stream, session, hubTx, outRx)
+		}
+	}
+	stream.Close()
+	_ = EmitWsOutClosedOnce(exitFlag, hubTx, session)
 }

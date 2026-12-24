@@ -2,8 +2,8 @@
 
 Pure-Lin Engine.IO protocol v4 server transport for Lin: HTTP long-polling, WebSocket, handshake, server-side ping/pong heartbeat, binary messages, and polling-to-WebSocket upgrade. It is the transport layer used by `socket-io` and can also be used directly by other realtime protocols.
 
-- Package: `lin-community/engine-io` `0.1.0`
-- Dependency: `lin-community/ws >=0.3.0`, standard library (`std.net`, `std.http`, `std.encoding`, `std.time`, `std.rand`)
+- Package: `lin-community/engine-io` `0.1.3`
+- Dependency: `lin-community/ws >=0.4.3`, standard library (`std.net`, `std.tls`, `std.http`, `std.encoding`, `std.time`, `std.rand`)
 - Pure Lin: no FFI, no `unsafe`, no third-party native libraries
 - Protocol: Engine.IO protocol **v4** (`engine.io-client@6.x`, verified against `engine.io-client@6.6.3`)
 
@@ -11,11 +11,11 @@ Pure-Lin Engine.IO protocol v4 server transport for Lin: HTTP long-polling, WebS
 
 ```toml
 [dependencies]
-"lin-community/engine-io" = ">=0.1.0"
+"lin-community/engine-io" = ">=0.1.3"
 ```
 
 ```bash
-lin add lin-community/engine-io --version ">=0.1.0"
+lin add lin-community/engine-io --version ">=0.1.3"
 ```
 
 ## Quick Start
@@ -91,6 +91,7 @@ pub fun Main() -> I64 {
 | :--- | :--- |
 | `EngineIoServer.New(opts)` | Validate options and create bounded channels |
 | `EngineIoServer.Listen(host, port)` / `Port()` | Bind TCP listener (`127.0.0.1`, `0.0.0.0`, hostnames) |
+| `EngineIoServer.ListenTls(host, port, cfg)` | Bind native `std.tls` TLS 1.3 listener (`wss://` and HTTPS polling) |
 | `EngineIoServer.Start()` | Spawn accept loop and single-owner hub |
 | `EngineIoServer.Events()` / `Commands()` | Application event receiver / command sender |
 | `EngineIoServer.Stats()` | Snapshot `EngineIoStats` (zeros when closed/timed out) |
@@ -115,6 +116,8 @@ pub fun Main() -> I64 {
 | :--- | :--- |
 | `SendText { session, text }` | Send `4<text>` (WS immediately; polling outbox; `Upgrading` queued until upgrade completes) |
 | `SendBinary { session, data }` | Send WS binary frame or polling `b<base64>` |
+| `BroadcastText { sessions, text }` | Encode unmasked WS frame once via `ws.EncodeServerFrameInto` and fan out `WsOut.PreEncoded` to WS sessions (polling sessions queued normally) |
+| `BroadcastBinary { sessions, data }` | Encode unmasked WS binary frame once and fan out `WsOut.PreEncoded` to WS sessions (polling sessions queued normally) |
 | `CloseSession { session, reason }` | Close session (WS sends `1` + close frame; pending GET receives `1`) |
 | `GetStats { reply }` | Request a `EngineIoStats` snapshot |
 | `Shutdown` | Close all sessions (`server close`) and stop the hub |
@@ -196,10 +199,10 @@ node interop/run.mjs
 - No `permessage-deflate` WebSocket extension.
 - No HTTP keep-alive: every HTTP response is followed by connection close (`Connection: close`), one short task per HTTP connection.
 - No clustering or sticky-session support.
-- No TLS termination in-process (terminate TLS at a reverse proxy or use a TLS-terminating front layer).
+- Native TLS 1.3 is supported via `ListenTls(host, port, tls.TlsServerConfig)` (`std.tls`). Plain TCP WebSocket sessions split via `ws.Conn.SplitPlain()` into true blocking full-duplex reader/writer coroutines (zero 10 ms polling wakeups); TLS WebSocket sessions run in a single-owner protected loop because `TlsStream.{Read,Write}` both mutate stream state.
 - No `remoteAddr` exposure: `std.net.TcpStream` does not expose peer metadata to this layer.
 - Compatibility is verified only with `engine.io-client@6.x` (Engine.IO protocol v4), not arbitrary third-party clients. `engine.io-client@6` exports `Socket` (not `io`) and defaults its request path to `/engine.io/`; pass `path: "/socket.io/"` (or change `EngineIoOptions.path`) when connecting to the default server path.
 - Event queue overflow is non-blocking: events that do not fit in `eventQueueCap` are dropped and counted in `EngineIoStats.droppedEvents` (per-session outbound WebSocket channel drops are also counted).
-- WebSocket reads use a `Poll`-style 10 ms read timeout loop, so inbound WS frames can experience up to ~10 ms polling latency; HTTP upgrade handshakes and polling responses are event-driven.
+- Plain TCP WebSocket connections are fully blocking and event-driven; TLS WebSocket connections use a 10 ms read timeout in their single-owner loop. HTTP upgrade handshakes and polling responses are event-driven.
 - Chunked HTTP request bodies and `Expect: 100-continue` are not supported; `Content-Length` bodies up to `maxHttpBodyBytes` are supported.
 - Each HTTP connection consumes one coroutine task; very high connection churn is bounded by OS backlog and task scheduling rather than an internal connection pool.

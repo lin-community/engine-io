@@ -1,13 +1,13 @@
-//! Per-TCP-connection task: minimal HTTP request read, path/OPTIONS handling, polling hub
-//! round-trip, and WebSocket upgrade handoff.
+//! Per-connection task: minimal HTTP request read, path/OPTIONS handling, polling hub
+//! round-trip, and WebSocket upgrade handoff for both plain TCP and native `std.tls`.
 
 @file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
 
 import std.http
-import std.io
 import std.net
 import std.strings
 import std.time
+import std.tls
 import ws
 
 fun ReqHasUpgradeWebsocket(req: http.Request) -> Bool {
@@ -17,11 +17,19 @@ fun ReqHasUpgradeWebsocket(req: http.Request) -> Bool {
 	}
 }
 
-fun WriteConnError(stream: net.TcpStream, opts: EngineIoOptions, status: I64, statusText: String, contentType: String, body: String) {
-	_ = WriteHttpResponse(stream, status, statusText, contentType, CorsHeaders(opts), body)
+fun WriteConnErrorWire(var conn: WireConn, opts: EngineIoOptions, status: I64, statusText: String, contentType: String, body: String) {
+	_ = WriteHttpResponseTo(var conn, status, statusText, contentType, CorsHeaders(opts), body)
 }
 
-fun HandleWsConn(var stream: net.TcpStream, opts: EngineIoOptions, head: HttpHead, params: List[struct(String, String)], hubTx: Sender[HubMsg]) -> Unit {
+fun WsMaxFrameBytes(opts: EngineIoOptions) -> I64 {
+	if opts.maxPayloadBytes > ws.DEFAULT_MAX_PAYLOAD_BYTES {
+		opts.maxPayloadBytes
+	} else {
+		ws.DEFAULT_MAX_PAYLOAD_BYTES
+	}
+}
+
+fun HandleWsConnWire(var conn: WireConn, opts: EngineIoOptions, head: HttpHead, params: List[struct(String, String)], hubTx: Sender[HubMsg]) -> Unit {
 	let outCh = Channel[WsOut].New(256)
 	let outPair = outCh.Split()
 	let outTx = outPair.0
@@ -45,55 +53,61 @@ fun HandleWsConn(var stream: net.TcpStream, opts: EngineIoOptions, head: HttpHea
 		.Ok(decision) => {
 			match decision {
 				.Reject{ status; statusText; contentType; body } => {
-					WriteConnError(stream, opts, status, statusText, contentType, body)
+					WriteConnErrorWire(var conn, opts, status, statusText, contentType, body)
 				}
 				.Accept{ session; out } => {
 					_ = out
-					match ws.AcceptUpgrade(stream, head.req, head.leftover) {
-						.Ok(conn) => {
-							var wsConn = conn
-							RunWsTask(var wsConn, session, hubTx, outRx)
+					match conn {
+						.Plain(stream) => {
+							match ws.AcceptUpgrade(stream, head.req, head.leftover) {
+								.Ok(wsC) => {
+									var wsConn = wsC
+									RunWsTask(var wsConn, session, hubTx, outRx)
+								}
+								.Err(_) => {
+									_ = hubTx.TrySend(HubMsg.WsInbound{ session: session; msg: WsInbound.Closed("handshake failed") })
+								}
+							}
 						}
-						.Err(_) => {
-							_ = hubTx <- HubMsg.WsInbound{ session: session; msg: WsInbound.Closed("handshake failed") }
+						.Tls(ts) => {
+							var tlsStream = ts
+							RunWsTlsTask(var tlsStream, head.req, head.leftover, WsMaxFrameBytes(opts), session, hubTx, outRx)
 						}
 					}
 				}
 			}
 		}
 		.Empty => {
-			WriteConnError(stream, opts, 503, "Service Unavailable", "text/plain; charset=UTF-8", "timeout")
+			WriteConnErrorWire(var conn, opts, 503, "Service Unavailable", "text/plain; charset=UTF-8", "timeout")
 		}
 		.Closed => {
-			WriteConnError(stream, opts, 503, "Service Unavailable", "text/plain; charset=UTF-8", "timeout")
+			WriteConnErrorWire(var conn, opts, 503, "Service Unavailable", "text/plain; charset=UTF-8", "timeout")
 		}
 	}
 }
 
-pub fun ConnTask(stream0: net.TcpStream, opts: EngineIoOptions, hubTx: Sender[HubMsg]) -> Unit {
-	var stream = stream0
-	stream.SetReadTimeout(time.Duration.FromMillis(opts.httpReadTimeoutMs))
-	let head = match ReadHttpRequest(stream, opts.maxHttpHeaderBytes, opts.maxHttpBodyBytes) {
+fun ConnTaskWire(var conn: WireConn, opts: EngineIoOptions, hubTx: Sender[HubMsg]) -> Unit {
+	conn.SetReadTimeout(time.Duration.FromMillis(opts.httpReadTimeoutMs))
+	let head = match ReadHttpRequestFrom(var conn, opts.maxHttpHeaderBytes, opts.maxHttpBodyBytes) {
 		.Ok(h) => h
 		.Err(e) => {
 			match e.kind {
 				.TooLarge => {
-					WriteConnError(stream, opts, 413, "Payload Too Large", "text/plain; charset=UTF-8", "payload too large")
+					WriteConnErrorWire(var conn, opts, 413, "Payload Too Large", "text/plain; charset=UTF-8", "payload too large")
 				}
 				.BadRequest => {
 					let r = ErrorResponse(3, ErrorMessage(3))
-					WriteConnError(stream, opts, r.0, r.1, r.2, r.3)
+					WriteConnErrorWire(var conn, opts, r.0, r.1, r.2, r.3)
 				}
 				_ => {}
 			}
-			var st = stream
-			st.Close()
+			conn.Close()
 			return
 		}
 	}
 	let split = SplitPathQuery(head.req.path)
 	if split.0 != opts.path {
-		WriteConnError(stream, opts, 404, "Not Found", "text/plain; charset=UTF-8", "Not Found")
+		WriteConnErrorWire(var conn, opts, 404, "Not Found", "text/plain; charset=UTF-8", "Not Found")
 		return
 	}
 	if head.req.method == "OPTIONS" {
@@ -104,12 +118,12 @@ pub fun ConnTask(stream0: net.TcpStream, opts: EngineIoOptions, hubTx: Sender[Hu
 			extra.Push(cors[ci])
 			ci += 1
 		}
-		_ = WriteHttpResponse(stream, 204, "No Content", "text/plain; charset=UTF-8", extra, "")
+		_ = WriteHttpResponseTo(var conn, 204, "No Content", "text/plain; charset=UTF-8", extra, "")
 		return
 	}
 	let params = ParseQuery(split.1)
 	if QueryGet(params, "transport") == "websocket" && ReqHasUpgradeWebsocket(head.req) {
-		HandleWsConn(var stream, opts, head, params, hubTx)
+		HandleWsConnWire(var conn, opts, head, params, hubTx)
 		return
 	}
 	let replyCh = Channel[HttpReply].New(1)
@@ -120,13 +134,34 @@ pub fun ConnTask(stream0: net.TcpStream, opts: EngineIoOptions, hubTx: Sender[Hu
 	let waitMs = opts.pollingHoldMs + opts.httpReadTimeoutMs + 1000
 	match replyRx.RecvTimeoutMs(waitMs) {
 		.Ok(reply) => {
-			_ = WriteHttpResponse(stream, reply.status, reply.statusText, reply.contentType, reply.extraHeaders, reply.body)
+			_ = WriteHttpResponseTo(var conn, reply.status, reply.statusText, reply.contentType, reply.extraHeaders, reply.body)
 		}
 		.Empty => {
-			WriteConnError(stream, opts, 503, "Service Unavailable", "text/plain; charset=UTF-8", "timeout")
+			WriteConnErrorWire(var conn, opts, 503, "Service Unavailable", "text/plain; charset=UTF-8", "timeout")
 		}
 		.Closed => {
-			WriteConnError(stream, opts, 503, "Service Unavailable", "text/plain; charset=UTF-8", "timeout")
+			WriteConnErrorWire(var conn, opts, 503, "Service Unavailable", "text/plain; charset=UTF-8", "timeout")
 		}
 	}
+}
+
+/// Handles a single accepted plain TCP connection for HTTP polling or WebSocket upgrade.
+pub fun ConnTask(stream0: net.TcpStream, opts: EngineIoOptions, hubTx: Sender[HubMsg]) -> Unit {
+	var conn = WireConn.Plain(stream0)
+	ConnTaskWire(var conn, opts, hubTx)
+}
+
+/// Completes a native `std.tls` server handshake on `stream0` and handles HTTP polling or WSS upgrade.
+pub fun TlsConnTask(stream0: net.TcpStream, cfg: tls.TlsServerConfig, opts: EngineIoOptions, hubTx: Sender[HubMsg]) -> Unit {
+	var tcp = stream0
+	tcp.SetReadTimeout(time.Duration.FromMillis(opts.httpReadTimeoutMs))
+	let tlsStream = match tls.TlsStream.AcceptWith(tcp, cfg) {
+		.Ok(s) => s
+		.Err(_) => {
+			tcp.Close()
+			return
+		}
+	}
+	var conn = WireConn.Tls(tlsStream)
+	ConnTaskWire(var conn, opts, hubTx)
 }

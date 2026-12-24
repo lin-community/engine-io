@@ -7,6 +7,80 @@ import std.http
 import std.io
 import std.net
 import std.strings
+import std.time
+import std.tls
+
+/// Unified byte transport supporting plain TCP and native `std.tls.TlsStream`.
+pub enum WireConn {
+	Plain(net.TcpStream)
+	Tls(tls.TlsStream)
+}
+
+def WireConn {
+	pub fun Read(var self, buf: List[U8], max: I64) -> I64 ! io.IoError {
+		match *self {
+			.Plain(s0) => {
+				var s = s0
+				let r = s.Read(buf, max)
+				*self = .Plain(s)
+				r
+			}
+			.Tls(s0) => {
+				var s = s0
+				let r = s.Read(buf, max)
+				*self = .Tls(s)
+				r
+			}
+		}
+	}
+
+	pub fun Write(var self, data: Slice[U8]) -> I64 ! io.IoError {
+		match *self {
+			.Plain(s0) => {
+				var s = s0
+				let r = s.Write(data)
+				*self = .Plain(s)
+				r
+			}
+			.Tls(s0) => {
+				var s = s0
+				let r = s.Write(data)
+				*self = .Tls(s)
+				r
+			}
+		}
+	}
+
+	pub fun SetReadTimeout(var self, d: time.Duration) {
+		match *self {
+			.Plain(s0) => {
+				var s = s0
+				s.SetReadTimeout(d)
+				*self = .Plain(s)
+			}
+			.Tls(s0) => {
+				var s = s0
+				s.SetReadTimeout(d)
+				*self = .Tls(s)
+			}
+		}
+	}
+
+	pub fun Close(var self) {
+		match *self {
+			.Plain(s0) => {
+				var s = s0
+				s.Close()
+				*self = .Plain(s)
+			}
+			.Tls(s0) => {
+				var s = s0
+				s.Close()
+				*self = .Tls(s)
+			}
+		}
+	}
+}
 
 pub struct HttpHead {
 	pub req: http.Request
@@ -116,10 +190,9 @@ fun ScanHeaders(headBytes: Slice[U8], headerBlockEnd: I64) -> HeaderScan {
 	}
 }
 
-/// Reads a complete HTTP/1.1 request (headers + `Content-Length` body) from `stream`.
+/// Reads a complete HTTP/1.1 request (headers + `Content-Length` body) from a `WireConn`.
 /// Chunked transfer encoding and `Expect: 100-continue` are not supported.
-pub fun ReadHttpRequest(stream0: net.TcpStream, maxHeaderBytes: I64, maxBodyBytes: I64) -> HttpHead ! EngineIoError {
-	var stream = stream0
+pub fun ReadHttpRequestFrom(var conn: WireConn, maxHeaderBytes: I64, maxBodyBytes: I64) -> HttpHead ! EngineIoError {
 	let buf: List[U8] = []
 	var limit = maxHeaderBytes
 	if limit <= 0 {
@@ -133,7 +206,7 @@ pub fun ReadHttpRequest(stream0: net.TcpStream, maxHeaderBytes: I64, maxBodyByte
 		if buf.Len() > limit {
 			return .Err(EngineIoError.New(.TooLarge, "request headers too large"))
 		}
-		let got = match stream.Read(buf, 4096) {
+		let got = match conn.Read(buf, 4096) {
 			.Ok(n) => n
 			.Err(e) => {
 				if e.kind == .TimedOut {
@@ -164,7 +237,7 @@ pub fun ReadHttpRequest(stream0: net.TcpStream, maxHeaderBytes: I64, maxBodyByte
 	}
 	let bodyEnd = headerBlockEnd + bodyLen
 	for buf.Len() < bodyEnd {
-		let got = match stream.Read(buf, 4096) {
+		let got = match conn.Read(buf, 4096) {
 			.Ok(n) => n
 			.Err(e) => {
 				if e.kind == .TimedOut {
@@ -191,15 +264,21 @@ pub fun ReadHttpRequest(stream0: net.TcpStream, maxHeaderBytes: I64, maxBodyByte
 	.Ok(HttpHead{ req: req; leftover: leftover })
 }
 
-fun SendAll(stream0: net.TcpStream, data: Slice[U8]) -> Unit ! EngineIoError {
-	var stream = stream0
+/// Reads a complete HTTP/1.1 request (headers + `Content-Length` body) from `stream`.
+/// Chunked transfer encoding and `Expect: 100-continue` are not supported.
+pub fun ReadHttpRequest(stream0: net.TcpStream, maxHeaderBytes: I64, maxBodyBytes: I64) -> HttpHead ! EngineIoError {
+	var conn = WireConn.Plain(stream0)
+	ReadHttpRequestFrom(var conn, maxHeaderBytes, maxBodyBytes)
+}
+
+fun SendAllWire(var conn: WireConn, data: Slice[U8]) -> Unit ! EngineIoError {
 	let total = data.Len()
 	var offset: I64 = 0
 	for offset < total {
 		let remain = total - offset
 		let chunk = if remain > 65536 { 65536 } else { remain }
 		let part = data[offset..offset + chunk]
-		let sent = match stream.Write(part) {
+		let sent = match conn.Write(part) {
 			.Ok(n) => n
 			.Err(e) => return .Err(EngineIoError.New(.Io, e.ToString()))
 		}
@@ -210,14 +289,19 @@ fun SendAll(stream0: net.TcpStream, data: Slice[U8]) -> Unit ! EngineIoError {
 }
 
 /// Writes a complete HTTP/1.1 response (`Content-Length`, `Connection: close`, optional CORS headers)
+/// to `conn` and closes it.
+pub fun WriteHttpResponseTo(var conn: WireConn, status: I64, statusText: String, contentType: String, extraHeaders: List[struct(String, String)], body: String) -> Unit ! EngineIoError {
+	let wire = BuildHttpResponse(status, statusText, contentType, extraHeaders, body)
+	let res = SendAllWire(var conn, wire.Bytes())
+	conn.Close()
+	res
+}
+
+/// Writes a complete HTTP/1.1 response (`Content-Length`, `Connection: close`, optional CORS headers)
 /// and closes `stream`.
 pub fun WriteHttpResponse(stream0: net.TcpStream, status: I64, statusText: String, contentType: String, extraHeaders: List[struct(String, String)], body: String) -> Unit ! EngineIoError {
-	let wire = BuildHttpResponse(status, statusText, contentType, extraHeaders, body)
-	let bytes = wire.Bytes()
-	let res = SendAll(stream0, bytes)
-	var st = stream0
-	st.Close()
-	res
+	var conn = WireConn.Plain(stream0)
+	WriteHttpResponseTo(var conn, status, statusText, contentType, extraHeaders, body)
 }
 
 fun BuildHttpResponse(status: I64, statusText: String, contentType: String, extraHeaders: List[struct(String, String)], body: String) -> String {

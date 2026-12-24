@@ -4,10 +4,12 @@
 
 import std.net
 import std.time
+import std.tls
 
 pub struct EngineIoServer {
 	opts: EngineIoOptions
 	listener: ?net.TcpListener
+	tlsConfig: ?tls.TlsServerConfig
 	port: I64
 	cmdTx: Sender[EngineIoCommand]
 	cmdRx: Receiver[EngineIoCommand]
@@ -33,6 +35,7 @@ def EngineIoServer {
 		.Ok(EngineIoServer{
 			opts: opts
 			listener: .None
+			tlsConfig: .None
 			port: 0
 			cmdTx: cmdPair.0
 			cmdRx: cmdPair.1
@@ -86,6 +89,13 @@ def EngineIoServer {
 		.Ok(.())
 	}
 
+	/// Binds and listens for TLS 1.3 connections on `host:port` using native `std.tls`.
+	pub fun ListenTls(var self, host: String, port: I64, cfg: tls.TlsServerConfig) -> Unit ! EngineIoError {
+		try self.Listen(host, port)
+		self.tlsConfig = .Some(cfg)
+		.Ok(.())
+	}
+
 	/// Returns the bound TCP port (0 before `Listen`).
 	pub fun Port(self) -> I64 {
 		self.port
@@ -110,6 +120,7 @@ def EngineIoServer {
 		let evTx = self.evTx
 		let hubRx = self.hubRx
 		let hubTx = self.hubTx
+		let tlsCfgOpt = self.tlsConfig
 		_ = spawn { HubLoop(opts, cmdRx, evTx, hubRx, listener) }
 		_ = spawn {
 			var errs: I64 = 0
@@ -118,7 +129,14 @@ def EngineIoServer {
 					.Ok(s) => {
 						errs = 0
 						let st = s
-						_ = spawn { ConnTask(st, opts, hubTx) }
+						match tlsCfgOpt {
+							.Some(tcfg) => {
+								_ = spawn { TlsConnTask(st, tcfg, opts, hubTx) }
+							}
+							.None => {
+								_ = spawn { ConnTask(st, opts, hubTx) }
+							}
+						}
 					}
 					.Err(_) => {
 						errs += 1

@@ -18,6 +18,7 @@ pub struct HttpReply {
 pub enum WsOut {
 	Text(String)
 	Binary(List[U8])
+	PreEncoded(List[U8])
 	Close
 }
 
@@ -338,6 +339,14 @@ fun HandleCommand(var state: HubState, opts: EngineIoOptions, evTx: Sender[Engin
 				sess.outbox.Push(EngineIoPacket.MessageBinary(data))
 				state.sessions.Set(session, sess)
 			}
+			false
+		}
+		.BroadcastText{ sessions; text } => {
+			HandleBroadcastText(var state, opts, evTx, sessions, text)
+			false
+		}
+		.BroadcastBinary{ sessions; data } => {
+			HandleBroadcastBinary(var state, opts, evTx, sessions, data)
 			false
 		}
 		.CloseSession{ session; reason } => {

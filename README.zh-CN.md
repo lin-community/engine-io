@@ -2,8 +2,8 @@
 
 纯 Lin 实现的 Engine.IO 协议 v4 服务端传输层：HTTP 长轮询、WebSocket、握手、服务端心跳（ping/pong）、二进制消息以及 polling 到 WebSocket 升级。它是 `socket-io` 的传输底层，也可被其它实时协议直接复用。
 
-- 包名：`lin-community/engine-io` `0.1.0`
-- 依赖：`lin-community/ws >=0.3.0` 与标准库（`std.net`、`std.http`、`std.encoding`、`std.time`、`std.rand`）
+- 包名：`lin-community/engine-io` `0.1.3`
+- 依赖：`lin-community/ws >=0.4.3` 与标准库（`std.net`、`std.tls`、`std.http`、`std.encoding`、`std.time`、`std.rand`）
 - 纯 Lin：零 FFI、零 `unsafe`、零第三方原生库
 - 协议：Engine.IO protocol **v4**（`engine.io-client@6.x`，已用 `engine.io-client@6.6.3` 互通验证）
 
@@ -11,11 +11,11 @@
 
 ```toml
 [dependencies]
-"lin-community/engine-io" = ">=0.1.0"
+"lin-community/engine-io" = ">=0.1.3"
 ```
 
 ```bash
-lin add lin-community/engine-io --version ">=0.1.0"
+lin add lin-community/engine-io --version ">=0.1.3"
 ```
 
 ## 快速开始
@@ -91,6 +91,7 @@ pub fun Main() -> I64 {
 | :--- | :--- |
 | `EngineIoServer.New(opts)` | 校验选项并创建有界通道 |
 | `EngineIoServer.Listen(host, port)` / `Port()` | 绑定 TCP 监听（`127.0.0.1`、`0.0.0.0`、主机名） |
+| `EngineIoServer.ListenTls(host, port, cfg)` | 绑定原生 `std.tls` TLS 1.3 监听（支持 `wss://` 与 HTTPS polling） |
 | `EngineIoServer.Start()` | 启动 accept 循环与单 owner hub |
 | `EngineIoServer.Events()` / `Commands()` | 应用层事件接收器 / 命令发送器 |
 | `EngineIoServer.Stats()` | 获取 `EngineIoStats` 快照（关闭或超时返回全 0） |
@@ -115,6 +116,8 @@ pub fun Main() -> I64 {
 | :--- | :--- |
 | `SendText { session, text }` | 发送 `4<text>`（WS 立即发送；polling 进 outbox；`Upgrading` 期间排队到升级完成） |
 | `SendBinary { session, data }` | 发送 WS 二进制帧或 polling `b<base64>` |
+| `BroadcastText { sessions, text }` | 通过 `ws.EncodeServerFrameInto` 一次编码并通过 `WsOut.PreEncoded` 扇出到 WS 会话（polling 会话照常入队） |
+| `BroadcastBinary { sessions, data }` | 一次编码二进制 WS 帧并扇出到 WS 会话（polling 会话照常入队） |
 | `CloseSession { session, reason }` | 关闭会话（WS 先发 `1` 再发 close 帧；挂起 GET 收到 `1`） |
 | `GetStats { reply }` | 请求 `EngineIoStats` 快照 |
 | `Shutdown` | 关闭全部会话（`server close`）并停止 hub |
@@ -196,10 +199,10 @@ node interop/run.mjs
 - 不支持 `permessage-deflate` WebSocket 扩展。
 - 不支持 HTTP keep-alive：每个 HTTP 响应后连接关闭（`Connection: close`），每个 HTTP 连接一个轻量任务。
 - 不支持集群/sticky session。
-- 不在进程内终止 TLS（由反向代理或 TLS 前置层处理）。
+- 支持通过 `ListenTls(host, port, tls.TlsServerConfig)` 在进程内终止原生 TLS 1.3（`std.tls`）。明文 TCP WebSocket 会话通过 `ws.Conn.SplitPlain()` 拆分为真阻塞全双工读写双协程（零 10 ms 空转轮询）；TLS WebSocket 会话因 `TlsStream.{Read,Write}` 均需可变状态而保持单拥有者受保护循环。
 - 不暴露 `remoteAddr`（`std.net.TcpStream` 不向本层暴露对端信息）。
 - 仅验证与 `engine.io-client@6.x`（Engine.IO protocol v4）互通，不保证其它第三方客户端。`engine.io-client@6` 导出的是 `Socket`（不是 `io`），且默认请求路径为 `/engine.io/`；连接默认服务端路径时需传 `path: "/socket.io/"`（或修改 `EngineIoOptions.path`）。
 - 事件队列溢出为非阻塞丢弃：超出 `eventQueueCap` 的事件被丢弃并计入 `EngineIoStats.droppedEvents`（每会话 WS 出站通道满时丢弃也计入）。
-- WebSocket 读采用 10 ms 超时轮询（`Poll` 式），入站 WS 帧最多可能有约 10 ms 轮询延迟；HTTP 升级握手与 polling 响应为事件驱动。
+- 明文 TCP WebSocket 连接为全阻塞事件驱动；TLS WebSocket 连接在其单拥有者循环中采用 10 ms 读超时。HTTP 升级握手与 polling 响应为事件驱动。
 - 不支持分块 HTTP 请求体与 `Expect: 100-continue`；支持不超过 `maxHttpBodyBytes` 的 `Content-Length` 请求体。
 - 每个 HTTP 连接占用一个协程任务，极高连接抖动受 OS backlog 与任务调度约束，而非内部连接池。
