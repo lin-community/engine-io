@@ -1,0 +1,243 @@
+//! Engine.IO hub HTTP long-polling handlers and shared session packet dispatch.
+
+@file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import std.http
+
+fun EncodeSinglePayloadPacket(p: EngineIoPacket) -> String ! EngineIoError {
+	let one: List[EngineIoPacket] = [p]
+	EncodePollingPayload(one)
+}
+
+/// Takes all (or a maxPayload-bounded prefix) of the session outbox and replies to `reply`.
+fun TakeOutboxAndReply(var state: HubState, opts: EngineIoOptions, evTx: Sender[EngineIoEvent], session: I64, reply: Sender[HttpReply]) {
+	let s = match state.sessions.Get(session) {
+		.Some(v) => v
+		.None => {
+			SendErrorCode(var state, opts, reply, 1)
+			return
+		}
+	}
+	let packets = s.outbox
+	if packets.Len() == 0 {
+		SendRawReply(opts, reply, 200, "OK", "text/plain; charset=UTF-8", "6")
+		return
+	}
+	let sb = StringBuilder.WithCapacity(128)
+	let remaining: List[EngineIoPacket] = []
+	var totalLen: I64 = 0
+	var selected: I64 = 0
+	var overflowed = false
+	var singleTooLarge = false
+	var i: I64 = 0
+	for i < packets.Len() {
+		let p = packets[i]
+		if overflowed {
+			remaining.Push(p)
+		} else {
+			let enc = match EncodeSinglePayloadPacket(p) {
+				.Ok(v) => v
+				.Err(_) => ""
+			}
+			let addLen = enc.Len() + (if selected > 0 { 1 } else { 0 })
+			if selected == 0 && enc.Len() > opts.maxPayloadBytes {
+				singleTooLarge = true
+				overflowed = true
+			} else if selected > 0 && totalLen + addLen > opts.maxPayloadBytes {
+				overflowed = true
+				remaining.Push(p)
+			} else {
+				if selected > 0 {
+					sb.Append("\x1E")
+				}
+				sb.Append(enc)
+				totalLen += addLen
+				selected += 1
+			}
+		}
+		i += 1
+	}
+	if singleTooLarge {
+		var sess = s
+		sess.outbox = remaining
+		state.sessions.Set(session, sess)
+		CloseSessionHub(var state, opts, evTx, session, "message too large", false)
+		SendRawReply(opts, reply, 200, "OK", "text/plain; charset=UTF-8", "1")
+		return
+	}
+	var sess = s
+	sess.outbox = remaining
+	state.sessions.Set(session, sess)
+	SendRawReply(opts, reply, 200, "OK", "text/plain; charset=UTF-8", sb.Build())
+}
+
+fun HandlePollingGet(var state: HubState, opts: EngineIoOptions, evTx: Sender[EngineIoEvent], req: http.Request, params: List[struct(String, String)], reply: Sender[HttpReply], nowMs: I64) {
+	let sid = QueryGet(params, "sid")
+	if sid == "" {
+		if state.sessions.Len() >= opts.maxSessions {
+			state.stats.rejectedHandshakes += 1
+			SendRawReply(opts, reply, 503, "Service Unavailable", "text/plain; charset=UTF-8", "server full")
+			return
+		}
+		let newSid = match GenerateSid() {
+			.Ok(v) => v
+			.Err(_) => {
+				SendRawReply(opts, reply, 503, "Service Unavailable", "text/plain; charset=UTF-8", "sid generation failed")
+				return
+			}
+		}
+		let id = state.nextSession
+		state.nextSession += 1
+		let sess = EngineIoSession.New(id, newSid, .Polling, nowMs)
+		state.sessions.Set(id, sess)
+		state.sidToSession.Set(newSid, id)
+		state.stats.totalConnections += 1
+		state.stats.activeSessions += 1
+		let up: List[String] = if opts.allowWebSocket { ["websocket"] } else { [] }
+		let body = "0" + BuildOpenPayload(opts, newSid, up)
+		EmitEvent(var state, evTx, EngineIoEvent.Connected{ session: id; sid: newSid; transport: .Polling })
+		SendRawReply(opts, reply, 200, "OK", "text/plain; charset=UTF-8", body)
+		return
+	}
+	let id = match state.sidToSession.Get(sid) {
+		.Some(v) => v
+		.None => {
+			state.stats.rejectedHandshakes += 1
+			SendErrorCode(var state, opts, reply, 1)
+			return
+		}
+	}
+	let s = match state.sessions.Get(id) {
+		.Some(v) => v
+		.None => {
+			SendErrorCode(var state, opts, reply, 1)
+			return
+		}
+	}
+	if HubStateIs(s, .WebSocket) {
+		SendErrorCode(var state, opts, reply, 3)
+		return
+	}
+	if HubStateIs(s, .Closed) {
+		SendErrorCode(var state, opts, reply, 1)
+		return
+	}
+	// A polling GET during an in-flight WebSocket upgrade must complete with a noop so the
+	// client can finish pausing its polling transport before sending the upgrade packet.
+	if HubStateIs(s, .Upgrading) {
+		SendRawReply(opts, reply, 200, "OK", "text/plain; charset=UTF-8", "6")
+		return
+	}
+	if state.pendingPoll.Get(id).IsSome() {
+		SendErrorCode(var state, opts, reply, 3)
+		return
+	}
+	if s.outbox.Len() > 0 {
+		TakeOutboxAndReply(var state, opts, evTx, id, reply)
+		return
+	}
+	state.pendingPoll.Set(id, reply)
+	state.pollSince.Set(id, nowMs)
+}
+
+fun HandlePollingPost(var state: HubState, opts: EngineIoOptions, evTx: Sender[EngineIoEvent], req: http.Request, params: List[struct(String, String)], reply: Sender[HttpReply], nowMs: I64) {
+	let sid = QueryGet(params, "sid")
+	if sid == "" {
+		state.stats.rejectedHandshakes += 1
+		SendErrorCode(var state, opts, reply, 3)
+		return
+	}
+	let id = match state.sidToSession.Get(sid) {
+		.Some(v) => v
+		.None => {
+			state.stats.rejectedHandshakes += 1
+			SendErrorCode(var state, opts, reply, 1)
+			return
+		}
+	}
+	let s = match state.sessions.Get(id) {
+		.Some(v) => v
+		.None => {
+			SendErrorCode(var state, opts, reply, 1)
+			return
+		}
+	}
+	if HubStateIs(s, .WebSocket) {
+		SendErrorCode(var state, opts, reply, 3)
+		return
+	}
+	if HubStateIs(s, .Closed) {
+		SendErrorCode(var state, opts, reply, 1)
+		return
+	}
+	let body = req.body
+	if body.Len() == 0 {
+		SendErrorCode(var state, opts, reply, 3)
+		return
+	}
+	if body.Len() > opts.maxPayloadBytes {
+		state.stats.badRequests += 1
+		SendRawReply(opts, reply, 413, "Payload Too Large", "text/plain; charset=UTF-8", "payload too large")
+		CloseSessionHub(var state, opts, evTx, id, "payload too large", false)
+		return
+	}
+	let packets = match DecodePollingPayload(body) {
+		.Ok(v) => v
+		.Err(_) => {
+			SendErrorCode(var state, opts, reply, 3)
+			CloseSessionHub(var state, opts, evTx, id, "bad payload", false)
+			return
+		}
+	}
+	var i: I64 = 0
+	for i < packets.Len() {
+		HandleSessionPacket(var state, opts, evTx, id, packets[i])
+		i += 1
+	}
+	SendRawReply(opts, reply, 200, "OK", "text/plain; charset=UTF-8", "ok")
+}
+
+fun HandleSessionPacket(var state: HubState, opts: EngineIoOptions, evTx: Sender[EngineIoEvent], session: I64, p: EngineIoPacket) {
+	let s = match state.sessions.Get(session) {
+		.Some(v) => v
+		.None => return
+	}
+	match p {
+		.Open(_) => {
+			CloseSessionHub(var state, opts, evTx, session, "protocol error", true)
+		}
+		.Close => {
+			CloseSessionHub(var state, opts, evTx, session, "client close", false)
+		}
+		.Ping(d) => {
+			if HubStateIs(s, .WebSocket) {
+				WsSendText(var state, session, "3" + d)
+			} else {
+				var sess = s
+				sess.outbox.Push(EngineIoPacket.Pong(d))
+				state.sessions.Set(session, sess)
+			}
+		}
+		.Pong(_d) => {
+			var sess = s
+			sess.HandlePong()
+			state.sessions.Set(session, sess)
+		}
+		.MessageText(text) => {
+			if text.Len() > opts.maxPayloadBytes {
+				CloseSessionHub(var state, opts, evTx, session, "message too large", false)
+			} else {
+				EmitEvent(var state, evTx, EngineIoEvent.MessageText{ session: session; text: text })
+			}
+		}
+		.MessageBinary(data) => {
+			if data.Len() > opts.maxPayloadBytes {
+				CloseSessionHub(var state, opts, evTx, session, "message too large", false)
+			} else {
+				EmitEvent(var state, evTx, EngineIoEvent.MessageBinary{ session: session; data: data })
+			}
+		}
+		.Upgrade => {}
+		.Noop => {}
+	}
+}

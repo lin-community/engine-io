@@ -1,0 +1,62 @@
+//! Minimal Engine.IO v4 echo server example.
+//!
+//! Check from the package root:
+//!   lin check --deny-warnings examples/echo_server.lin
+
+// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-081 (`import engine_io` fails with PKG009 for hyphenated package names in Lin 0.21.0); use `import src as engine_io`.
+import src as engine_io
+
+pub fun Main() -> I64 {
+	var server = match engine_io.EngineIoServer.New(engine_io.EngineIoOptions.Default()) {
+		.Ok(s) => s
+		.Err(e) => {
+			Println(e.ToString())
+			return 1
+		}
+	}
+	match server.Listen("127.0.0.1", 3000) {
+		.Ok(_) => {}
+		.Err(e) => {
+			Println(e.ToString())
+			return 1
+		}
+	}
+	match server.Start() {
+		.Ok(_) => {}
+		.Err(e) => {
+			Println(e.ToString())
+			return 1
+		}
+	}
+	Println("engine-io echo server listening on port " + server.Port().ToString())
+	let events = server.Events()
+	let cmds = server.Commands()
+	for true {
+		match events.RecvTimeoutMs(100) {
+			.Ok(ev) => {
+				match ev {
+					.Connected{ session; sid; transport: _ } => {
+						_ = cmds.TrySend(.SendText{ session: session; text: "hello " + sid })
+					}
+					.MessageText{ session; text } => {
+						if text == "quit" {
+							_ = cmds.TrySend(.CloseSession{ session: session; reason: "client quit" })
+							break
+						}
+						_ = cmds.TrySend(.SendText{ session: session; text: text })
+					}
+					.MessageBinary{ session; data } => {
+						_ = cmds.TrySend(.SendBinary{ session: session; data: data })
+					}
+					.Disconnected{ session: _; reason: _ } => {}
+				}
+			}
+			.Empty => {}
+			.Closed => {
+				break
+			}
+		}
+	}
+	server.Close()
+	0
+}

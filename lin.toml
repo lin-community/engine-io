@@ -1,6 +1,6 @@
 [package]
 name = "engine-io"
-version = "0.1.1"
+version = "0.1.2"
 lin = ">=0.21.0"
 entry = "src"
 description = "Pure-Lin Engine.IO protocol v4 server transport: HTTP long-polling, WebSocket, heartbeat, binary messages, and polling-to-WebSocket upgrade."
