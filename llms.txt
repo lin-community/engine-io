@@ -1,0 +1,70 @@
+# Lin Programming Language — LLM Reference (lin 0.21.0)
+
+> Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
+
+## Syntax & Anti-Hallucination Quick Reference
+- **Declarations**: `fun Name(a: I64, b: String) -> I64 { ... }`, `let x = 1` (immutable), `var y = 2` (mutable), `const N = 10`. Visibility: `pub`, `internal`, or private by default. No `fn`, `mut`, `:=`, or mandatory semicolons.
+- **Methods & Traits**: `def Point { pub fun Len(self) -> F64 { ... }; pub fun Move(var self, dx: F64) { ... } }` and `def Point: ToString { ... }` (use `def`, NOT `impl`).
+- **Types & Generics**: `I8/I16/I32/I64/I128/ISize`, `U8/U16/U32/U64/U128/USize`, `F16/F32/F64`, `Bool`, `Char`, `String`, `Unit` (`F16`/`I128`/`U128` are non-FFI-safe across `@Extern`/`@Export`). Generics use brackets: `List[T]`, `Map[K, V]`, `Set[T]`, `?T` (`Option[T]`), `T ! E` (`Result[T, E]`), `^T` (heap ref), `*T` (unsafe raw ptr).
+- **Literals & Strings**: list `[1, 2]`, map `["k": 1]`, empty map `[:]`, struct `Point{ x: 1; y: 2 }` (separate inline fields with `;` or newlines, NOT `,`), byte literal `b'a'`, string interpolation `"hi ${name}"`, multiline indent-stripped `"""..."""` (content begins on next line), and raw strings `#"no "escape""#` / `#"""..."""#`.
+- **Control Flow**: `if cond { ... } else { ... }`, `if let .Some(v) = opt { ... }`, `for x in xs { ... }`, `for cond { ... }` (NO `while` keyword), `match v { .Ok(x) => x; .Err(e) => ... }`, `defer { ... }`.
+- **Error Handling**: `Result[T, E]` is written `T ! E` with `.Ok(v)` / `.Err(e)`. Propagate errors with prefix `try expr` (NOT postfix `?`). Coalesce `?T` with `opt ?? fallback`.
+- **Concurrency**: `let tk = spawn { ... }; tk.Join()`, `Channel[T].New(cap)` (`ch <- v`, `<-ch`), `Mutex[T].New(init)` (`.With[R]((st) => ...)` / `.Get()` / `.Set(v)`).
+- **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
+- **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
+
+## Module `src` [Requires: `HAS_NET`]
+Per-TCP-connection task: minimal HTTP request read, path/OPTIONS handling, polling hub
+- `pub fun ConnTask(stream0: net.TcpStream, opts: EngineIoOptions, hubTx: Sender[HubMsg]) -> Unit`
+- `pub struct HttpHead { pub req: http.Request pub leftover: List[U8] }`
+- `pub fun ReadHttpRequest(stream0: net.TcpStream, maxHeaderBytes: I64, maxBodyBytes: I64) -> Result[HttpHead,EngineIoError]` — Reads a complete HTTP/1.1 request (headers + `Content-Length` body) from `stream`.
+- `pub fun WriteHttpResponse(stream0: net.TcpStream, status: I64, statusText: String, contentType: String, extraHeaders: List[AnonPos(String,String)], body: String) -> Result[Unit,EngineIoError]` — Writes a complete HTTP/1.1 response (`Content-Length`, `Connection: close`, optional CORS headers)
+- `pub fun ParseQuery(query: String) -> List[AnonPos(String,String)]` — Parses a URL query string into ordered key/value pairs without percent-decoding.
+- `pub fun QueryGet(params: List[AnonPos(String,String)], key: String) -> String` — Returns the first value for `key` in `params`, or `""` when absent.
+- `pub fun SplitPathQuery(path: String) -> AnonPos(String,String)` — Splits a request path into `(path, query)` at the first `'?'`.
+- `pub fun ErrorMessage(code: I64) -> String` — Returns the official Engine.IO error message for numeric protocol error code `code`.
+- `pub fun ErrorResponse(code: I64, message: String) -> AnonPos(I64,String,String,String)` — Builds the Engine.IO HTTP error response tuple: `(status, statusText, contentType, body)`.
+- `pub fun CorsHeaders(opts: EngineIoOptions) -> List[AnonPos(String,String)]` — Builds the `extraHeaders` list for CORS when `corsAllowOrigin` is configured.
+- `pub struct HttpReply { pub status: I64 pub statusText: String pub contentType: String pub extraHeaders: List[AnonPos(String,String)] pub body: String }`
+- `pub enum WsOut { Text(String) Binary(List[U8]) Close }`
+- `pub enum WsInbound { Text(String) Binary(List[U8]) Closed(String) }`
+- `pub enum WsDecision { Accept(I64, Sender[WsOut]) Reject(I64, String, String, String) }`
+- `pub enum HubMsg { HttpReq(HttpHead, Sender[HttpReply]) WsUpgrade(http.Request, List[AnonPos(String,String)], List[U8], Sender[WsOut], Sender[WsInbound], Sender[WsDecision]) WsInbound(I64, WsInbound) WsOutClosed(I64) }`
+- `pub fun HubLoop(opts: EngineIoOptions, cmdRx: Receiver[EngineIoCommand], evTx: Sender[EngineIoEvent], hubRx: Receiver[HubMsg], listener: net.TcpListener) -> Unit`
+- `pub fun Main() -> I64`
+- `pub enum EngineIoTransport { Polling WebSocket }`
+- `pub enum EngineIoErrorKind { InvalidConfig Bind Io TooLarge Closed BadRequest SessionUnknown UnsupportedVersion Forbidden Protocol Timeout }`
+- `pub struct EngineIoError { pub kind: EngineIoErrorKind pub message: String }`
+- `pub fun EngineIoError.New(kind: EngineIoErrorKind, message: String) -> EngineIoError`
+- `pub fun EngineIoError.ToString(self) -> String`
+- `pub struct EngineIoOptions { pub path: String pub pingIntervalMs: I64 pub pingTimeoutMs: I64 pub maxPayloadBytes: I64 pub allowPolling: Bool pub allowWebSocket: Bool pub maxSessions: I64 pub pollingHoldMs: I64 pub upgradeTimeoutMs: I64 pub maxHttpHeaderBytes: I64 pub maxHttpBodyBytes: I64 pub httpReadTimeoutMs: I64 pub corsAllowOrigin: String pub eventQueueCap: I64 pub commandQueueCap: I64 }`
+- `pub fun EngineIoOptions.Default() -> EngineIoOptions`
+- `pub fun EngineIoOptions.Validate(self) -> Result[Unit,EngineIoError]`
+- `pub enum EngineIoEvent { Connected(I64, String, EngineIoTransport) MessageText(I64, String) MessageBinary(I64, List[U8]) Disconnected(I64, String) }`
+- `pub struct EngineIoStats { pub totalConnections: I64 pub activeSessions: I64 pub droppedEvents: I64 pub rejectedHandshakes: I64 pub wsUpgrades: I64 pub badRequests: I64 }`
+- `pub enum EngineIoCommand { SendText(I64, String) SendBinary(I64, List[U8]) CloseSession(I64, String) GetStats(Sender[EngineIoStats]) Shutdown }`
+- `pub enum EngineIoPacket { Open(String) Close Ping(String) Pong(String) MessageText(String) MessageBinary(List[U8]) Upgrade Noop }`
+- `pub fun EncodePacketText(p: EngineIoPacket) -> Result[String,EngineIoError]` — Encodes a single Engine.IO packet as text (WebSocket text frame / polling text packet).
+- `pub fun DecodePacketText(s: String) -> Result[EngineIoPacket,EngineIoError]` — Decodes a single Engine.IO text packet (without polling payload separators).
+- `pub fun EncodePollingPayload(packets: List[EngineIoPacket]) -> Result[String,EngineIoError]` — Encodes a list of packets as an Engine.IO polling payload joined by `0x1e`.
+- `pub fun DecodePollingPayload(body: String) -> Result[List[EngineIoPacket],EngineIoError]` — Decodes an Engine.IO polling payload split on `0x1e` (supports `b` base64 binary packets).
+- `pub struct EngineIoServer { /* private fields */ }`
+- `pub fun EngineIoServer.New(opts: EngineIoOptions) -> Result[EngineIoServer,EngineIoError]` — Validates `opts` and creates the bounded command/event channels and hub mailbox.
+- `pub fun EngineIoServer.Listen(var self, host: String, port: I64) -> Result[Unit,EngineIoError]` — Binds and listens on `host:port` (`"0.0.0.0"` / `"127.0.0.1"` / resolvable hosts).
+- `pub fun EngineIoServer.Port(self) -> I64` — Returns the bound TCP port (0 before `Listen`).
+- `pub fun EngineIoServer.Start(var self) -> Result[Unit,EngineIoError]` — Starts the accept loop and single-owner hub coroutines.
+- `pub fun EngineIoServer.Events(self) -> Receiver[EngineIoEvent]` — Returns the application event receiver.
+- `pub fun EngineIoServer.Commands(self) -> Sender[EngineIoCommand]` — Returns the command sender.
+- `pub fun EngineIoServer.Stats(self) -> EngineIoStats` — Requests a stats snapshot from the hub (returns all zeros when closed or timed out).
+- `pub fun EngineIoServer.Close(self)` — Idempotent shutdown: closes the listener and asks the hub to close all sessions.
+- `pub enum SessionTransportState { Polling Upgrading WebSocket Closed }`
+- `pub struct EngineIoSession { pub session: I64 pub sid: String pub state: SessionTransportState pub outbox: List[EngineIoPacket] pub lastPingMs: I64 pub awaitingPongSince: I64 pub upgradeSinceMs: I64 pub createdMs: I64 }`
+- `pub fun EngineIoSession.New(session: I64, sid: String, transport: EngineIoTransport, nowMs: I64) -> EngineIoSession`
+- `pub fun EngineIoSession.ShouldSendPing(self, opts: EngineIoOptions, nowMs: I64) -> Bool` — Returns `true` when a heartbeat ping should be sent at `nowMs`.
+- `pub fun EngineIoSession.ShouldTimeout(self, opts: EngineIoOptions, nowMs: I64) -> Bool` — Returns `true` when the session missed its pong deadline at `nowMs`.
+- `pub fun EngineIoSession.MarkPingSent(var self, nowMs: I64)` — Marks that a ping was emitted at `nowMs` and starts awaiting a pong.
+- `pub fun EngineIoSession.HandlePong(var self)` — Clears the awaiting-pong flag when a pong arrives; pongs outside a wait window are ignored.
+- `pub fun GenerateSid() -> Result[String,EngineIoError]` — Generates a 20-character URL-safe Engine.IO session id (15 random bytes base64url, unpadded).
+- `pub fun BuildOpenPayload(opts: EngineIoOptions, sid: String, upgrades: List[String]) -> String` — Builds the Engine.IO v4 open packet JSON payload (without the leading `'0'` type byte).
+- `pub fun RunWsTask(var conn: ws.Conn, session: I64, hubTx: Sender[HubMsg], outRx: Receiver[WsOut]) -> Unit`
+
