@@ -4,8 +4,8 @@ version = 1
 [[package]]
 name = "ws"
 git = "https://github.com/lin-community/ws.git"
-requested = "version:>=0.4.3"
-rev = "16f9d7f99fbe510223c6dee44ae00d2dbd7da2c4"
+requested = "version:>=0.5.0"
+rev = "e149769e4071638a7d76e41d725168cd7662ea60"
 pkg = "lin-community/ws"
-version = "0.4.3"
+version = "0.5.0"
 registry = "https://linlang-dev.github.io/packages"

@@ -237,7 +237,7 @@ fun TestWsDualCoroutinePushLatencyAndCleanExit(t: ^testing.Test) {
 	var client = match ws.Connect(url) {
 		.Ok(c) => c
 		.Err(e) => {
-			t.Fail("ws.Connect failed: " + e)
+			t.Fail("ws.Connect failed: " + e.ToString())
 			return
 		}
 	}
@@ -273,7 +273,7 @@ fun TestWsDualCoroutinePushLatencyAndCleanExit(t: ^testing.Test) {
 			}
 			.Ok(_) => t.Fail("unexpected non-text event")
 			.Err(e) => {
-				t.Fail("ReadEvent failed: " + e)
+				t.Fail("ReadEvent failed: " + e.ToString())
 				break
 			}
 		}
@@ -370,7 +370,7 @@ fun TestWsSimultaneousCloseEmitsWsOutClosedOnceRace(t: ^testing.Test) {
 			}
 			var wsConn = match ws.AcceptStream(tcp) {
 				.Ok(c) => c
-				.Err(e) => return "accept ws err: " + e
+				.Err(e) => return "accept ws err: " + e.ToString()
 			}
 			RunWsTask(var wsConn, 7, hubTx, outRx)
 			"ok"
@@ -379,7 +379,7 @@ fun TestWsSimultaneousCloseEmitsWsOutClosedOnceRace(t: ^testing.Test) {
 		var client = match ws.Connect(url) {
 			.Ok(c) => c
 			.Err(e) => {
-				t.Fail("ws.Connect failed: " + e)
+				t.Fail("ws.Connect failed: " + e.ToString())
 				listener.Close()
 				return
 			}
@@ -432,7 +432,7 @@ fun TestBroadcastTextAndBinaryMixedWsAndPolling(t: ^testing.Test) {
 	var ws1 = match ws.Connect(url) {
 		.Ok(c) => c
 		.Err(e) => {
-			t.Fail("ws1 connect failed: " + e)
+			t.Fail("ws1 connect failed: " + e.ToString())
 			return
 		}
 	}
@@ -443,7 +443,7 @@ fun TestBroadcastTextAndBinaryMixedWsAndPolling(t: ^testing.Test) {
 	var ws2 = match ws.Connect(url) {
 		.Ok(c) => c
 		.Err(e) => {
-			t.Fail("ws2 connect failed: " + e)
+			t.Fail("ws2 connect failed: " + e.ToString())
 			ws1.Shutdown()
 			return
 		}
@@ -554,7 +554,7 @@ fun TestListenTlsSelfSignedLoopbackAndPlaintextReject(t: ^testing.Test) {
 	var client = match ws.ConnectWithOptions(wssUrl, cOpts) {
 		.Ok(c) => c
 		.Err(e) => {
-			t.Fail("wss ConnectWithOptions failed: " + e)
+			t.Fail("wss ConnectWithOptions failed: " + e.ToString())
 			return
 		}
 	}

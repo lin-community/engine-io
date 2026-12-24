@@ -263,7 +263,7 @@ fun WsNextEvent(t: ^testing.Test, var c: ws.Conn, what: String) -> ws.Event {
 	match c.ReadEvent() {
 		.Ok(ev) => ev
 		.Err(e) => {
-			t.Fail("ws read failed waiting for " + what + ": " + e)
+			t.Fail("ws read failed waiting for " + what + ": " + e.ToString())
 			ws.Event.Text("")
 		}
 	}
@@ -274,7 +274,7 @@ fun WsConnectLoopback(t: ^testing.Test, port: I64, query: String) -> ws.Conn {
 	match ws.Connect(url) {
 		.Ok(c) => c
 		.Err(e) => {
-			t.Fail("ws.Connect failed: " + e)
+			t.Fail("ws.Connect failed: " + e.ToString())
 			panic "ws connect failed in test"
 		}
 	}
@@ -650,7 +650,7 @@ fun TestWsDirectConnect(t: ^testing.Test) {
 	}
 	match c.SendText("4hello") {
 		.Ok(_) => {}
-		.Err(e) => t.Fail("client SendText failed: " + e)
+		.Err(e) => t.Fail("client SendText failed: " + e.ToString())
 	}
 	let ev2 = WaitEvent(t, server, 2000, "MessageText hello")
 	match ev2 {
@@ -683,7 +683,7 @@ fun TestWsDirectConnect(t: ^testing.Test) {
 	let clientBin: List[U8] = [4, 5]
 	match c.SendBinary(clientBin) {
 		.Ok(_) => {}
-		.Err(e) => t.Fail("client SendBinary failed: " + e)
+		.Err(e) => t.Fail("client SendBinary failed: " + e.ToString())
 	}
 	let ev3 = WaitEvent(t, server, 2000, "MessageBinary client")
 	match ev3 {
@@ -713,7 +713,7 @@ fun TestWsUpgradeFromPolling(t: ^testing.Test) {
 	c.SetReadTimeoutMs(3000)
 	match c.SendText("2probe") {
 		.Ok(_) => {}
-		.Err(e) => t.Fail("send 2probe failed: " + e)
+		.Err(e) => t.Fail("send 2probe failed: " + e.ToString())
 	}
 	let probeReply = WsNextEvent(t, var c, "3probe")
 	match probeReply {
@@ -725,7 +725,7 @@ fun TestWsUpgradeFromPolling(t: ^testing.Test) {
 	t.Equal(pp.1, "6")
 	match c.SendText("5") {
 		.Ok(_) => {}
-		.Err(e) => t.Fail("send 5 failed: " + e)
+		.Err(e) => t.Fail("send 5 failed: " + e.ToString())
 	}
 	match server.Commands().TrySend(EngineIoCommand.SendText{ session: session; text: "hello" }) {
 		.Ok => {}
@@ -802,7 +802,7 @@ fun TestWsInvalidSid(t: ^testing.Test) {
 			t.Fail("ws.Connect should fail for unknown sid")
 		}
 		.Err(e) => {
-			t.Assert(e.Len() > 0, "ws.Connect error must be non-empty")
+			t.Assert(e.message.Len() > 0, "ws.Connect error must be non-empty")
 		}
 	}
 	// Verify the wire-level rejection status is 400 with Engine.IO code 1.
@@ -875,7 +875,7 @@ fun TestClientSendsOpenCloses(t: ^testing.Test) {
 	}
 	match c.SendText("0{}") {
 		.Ok(_) => {}
-		.Err(e) => t.Fail("send 0{} failed: " + e)
+		.Err(e) => t.Fail("send 0{} failed: " + e.ToString())
 	}
 	let ev = WaitEvent(t, server, 2000, "Disconnected protocol error")
 	match ev {
@@ -1002,12 +1002,12 @@ fun StressUpgradeClient(port: I64, clientId: I64) -> String {
 	let url = "ws://127.0.0.1:" + port.ToString() + "/socket.io/?EIO=4&transport=websocket&sid=" + sid
 	var c = match ws.Connect(url) {
 		.Ok(x) => x
-		.Err(e) => return "client " + clientId.ToString() + ": ws connect " + e
+		.Err(e) => return "client " + clientId.ToString() + ": ws connect " + e.ToString()
 	}
 	c.SetReadTimeoutMs(5000)
 	match c.SendText("2probe") {
 		.Ok(_) => {}
-		.Err(e) => return "client " + clientId.ToString() + ": send probe " + e
+		.Err(e) => return "client " + clientId.ToString() + ": send probe " + e.ToString()
 	}
 	match c.ReadEvent() {
 		.Ok(.Text(txt)) => {
@@ -1022,20 +1022,20 @@ fun StressUpgradeClient(port: I64, clientId: I64) -> String {
 		}
 		.Err(e) => {
 			c.Shutdown()
-			return "client " + clientId.ToString() + ": read probe " + e
+			return "client " + clientId.ToString() + ": read probe " + e.ToString()
 		}
 	}
 	match c.SendText("5") {
 		.Ok(_) => {}
-		.Err(e) => return "client " + clientId.ToString() + ": send 5 " + e
+		.Err(e) => return "client " + clientId.ToString() + ": send 5 " + e.ToString()
 	}
 	match c.SendText("4after" + clientId.ToString()) {
 		.Ok(_) => {}
-		.Err(e) => return "client " + clientId.ToString() + ": send after " + e
+		.Err(e) => return "client " + clientId.ToString() + ": send after " + e.ToString()
 	}
 	match c.SendText("1") {
 		.Ok(_) => {}
-		.Err(e) => return "client " + clientId.ToString() + ": send close " + e
+		.Err(e) => return "client " + clientId.ToString() + ": send close " + e.ToString()
 	}
 	match c.Close(1000, "bye") {
 		.Ok(_) => {}

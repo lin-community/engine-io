@@ -1,6 +1,6 @@
 [package]
 name = "engine-io"
-version = "0.1.3"
+version = "0.1.4"
 lin = ">=0.21.0"
 entry = "src"
 description = "Pure-Lin Engine.IO protocol v4 server transport: HTTP long-polling, WebSocket, heartbeat, binary messages, pre-encoded broadcast, native TLS 1.3, and polling-to-WebSocket upgrade."
@@ -8,4 +8,4 @@ description_zh = "纯 Lin 实现的 Engine.IO v4 服务端传输层：HTTP 长�
 license = "Apache-2.0"
 
 [dependencies]
-"lin-community/ws" = ">=0.4.3"
+"lin-community/ws" = ">=0.5.0"

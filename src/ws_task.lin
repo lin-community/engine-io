@@ -137,7 +137,7 @@ fun RunWsTaskSingleOwner(var conn: ws.Conn, session: I64, hubTx: Sender[HubMsg],
 				}
 			}
 			.Err(e) => {
-				if e != ws.ERR_READ_TIMEOUT {
+				if e.kind != .Timeout {
 					SendWsInboundClosedNonBlocking(hubTx, session, "transport error")
 					running = false
 				}
@@ -222,7 +222,10 @@ fun WriteAllTls(var stream: tls.TlsStream, data: Slice[U8]) -> Unit ! io.IoError
 
 fun SendTlsServerFrame(var stream: tls.TlsStream, opcode: ws.Opcode, payload: Slice[U8]) -> Unit ! String {
 	let dst: List[U8] = []
-	try ws.EncodeServerFrameInto(dst, opcode, payload)
+	match ws.EncodeServerFrameInto(dst, opcode, payload) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(e.ToString())
+	}
 	match WriteAllTls(var stream, dst.AsSlice()) {
 		.Ok(_) => .Ok(.())
 		.Err(e) => .Err(e.ToString())
@@ -328,9 +331,9 @@ pub fun RunWsTlsTask(var stream: tls.TlsStream, req: http.Request, leftover: Lis
 		let decoded = match ws.DecodeFrameAt(readBuf, readPos, true, maxFrameBytes) {
 			.Ok(v) => v
 			.Err(e) => {
-				let code = if e.Contains("UTF-8") {
+				let code = if e.message.Contains("UTF-8") {
 					ws.CloseCode.INVALID_PAYLOAD
-				} else if e.Contains("max") {
+				} else if e.kind == .LimitExceeded {
 					ws.CloseCode.MESSAGE_TOO_BIG
 				} else {
 					ws.CloseCode.PROTOCOL_ERROR
