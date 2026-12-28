@@ -71,22 +71,36 @@ pub fun EncodePollingPayload(packets: List[EngineIoPacket]) -> String ! EngineIo
 	if n == 0 {
 		return .Ok("")
 	}
-	let sb = StringBuilder.WithCapacity(64)
+	let sb = StringBuilder.WithCapacity(n * 24)
 	var i: I64 = 0
 	for i < n {
 		if i > 0 {
-			sb.Append("\x1E")
+			sb.AppendByte(RECORD_SEPARATOR)
 		}
-		let p = packets[i]
-		match p {
-			.MessageBinary(data) => {
-				sb.Append("b")
-				sb.Append(encoding.Base64Encode(data.AsSlice()))
+		match packets[i] {
+			.Open(data) => {
+				sb.AppendByte(b'0')
+				sb.Append(data)
 			}
-			_ => {
-				let text = try EncodePacketText(p)
+			.Close => sb.AppendByte(b'1')
+			.Ping(data) => {
+				sb.AppendByte(b'2')
+				sb.Append(data)
+			}
+			.Pong(data) => {
+				sb.AppendByte(b'3')
+				sb.Append(data)
+			}
+			.MessageText(text) => {
+				sb.AppendByte(b'4')
 				sb.Append(text)
 			}
+			.MessageBinary(data) => {
+				sb.AppendByte(b'b')
+				sb.Append(encoding.Base64Encode(data.AsSlice()))
+			}
+			.Upgrade => sb.AppendByte(b'5')
+			.Noop => sb.AppendByte(b'6')
 		}
 		i += 1
 	}
@@ -115,17 +129,38 @@ pub fun DecodePollingPayload(body: String) -> List[EngineIoPacket] ! EngineIoErr
 				return .Err(EngineIoError.New(.Protocol, "empty packet"))
 			}
 			if bytes[start] == b'b' {
-				let b64 = String.FromBytes(bytes[start + 1..i])
+				let b64 = body.Slice(start + 1, i)
 				let raw = match encoding.Base64Decode(b64) {
 					.Ok(v) => v
 					.Err(_) => return .Err(EngineIoError.New(.Protocol, "invalid base64 binary payload"))
 				}
 				out.Push(EngineIoPacket.MessageBinary(raw))
 			} else {
-				let seg = String.FromBytes(bytes[start..i])
-				match DecodePacketText(seg) {
-					.Ok(p) => out.Push(p)
-					.Err(e) => return .Err(e)
+				let kind = bytes[start]
+				match kind {
+					b'0' => out.Push(EngineIoPacket.Open(body.Slice(start + 1, i)))
+					b'1' => {
+						if i - start != 1 {
+							return .Err(EngineIoError.New(.Protocol, "unexpected data for packet type"))
+						}
+						out.Push(EngineIoPacket.Close)
+					}
+					b'2' => out.Push(EngineIoPacket.Ping(body.Slice(start + 1, i)))
+					b'3' => out.Push(EngineIoPacket.Pong(body.Slice(start + 1, i)))
+					b'4' => out.Push(EngineIoPacket.MessageText(body.Slice(start + 1, i)))
+					b'5' => {
+						if i - start != 1 {
+							return .Err(EngineIoError.New(.Protocol, "unexpected data for packet type"))
+						}
+						out.Push(EngineIoPacket.Upgrade)
+					}
+					b'6' => {
+						if i - start != 1 {
+							return .Err(EngineIoError.New(.Protocol, "unexpected data for packet type"))
+						}
+						out.Push(EngineIoPacket.Noop)
+					}
+					_ => return .Err(EngineIoError.New(.Protocol, "unknown packet type"))
 				}
 			}
 			start = i + 1
