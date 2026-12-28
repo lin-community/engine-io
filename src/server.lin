@@ -9,7 +9,7 @@ import std.tls
 pub struct EngineIoServer {
 	opts: EngineIoOptions
 	listener: ?net.TcpListener
-	tlsConfig: ?tls.TlsServerConfig
+	tlsConfig: ?tls.ServerConfig
 	port: I64
 	cmdTx: Sender[EngineIoCommand]
 	cmdRx: Receiver[EngineIoCommand]
@@ -51,7 +51,9 @@ def EngineIoServer {
 
 	/// Binds and listens on `host:port` (`"0.0.0.0"` / `"127.0.0.1"` / resolvable hosts).
 	pub fun Listen(var self, host: String, port: I64) -> Unit ! EngineIoError {
-		if *self.closed { return .Err(EngineIoError.New(.Closed, "server is closed")) }
+		if *self.closed {
+			return .Err(EngineIoError.New(.Closed, "server is closed"))
+		}
 		if self.hasListener {
 			return .Err(EngineIoError.New(.InvalidConfig, "server is already listening"))
 		}
@@ -90,7 +92,7 @@ def EngineIoServer {
 	}
 
 	/// Binds and listens for TLS 1.3 connections on `host:port` using native `std.tls`.
-	pub fun ListenTls(var self, host: String, port: I64, cfg: tls.TlsServerConfig) -> Unit ! EngineIoError {
+	pub fun ListenTls(var self, host: String, port: I64, cfg: tls.ServerConfig) -> Unit ! EngineIoError {
 		try self.Listen(host, port)
 		self.tlsConfig = .Some(cfg)
 		.Ok(.())
@@ -103,7 +105,9 @@ def EngineIoServer {
 
 	/// Starts the accept loop and single-owner hub coroutines.
 	pub fun Start(var self) -> Unit ! EngineIoError {
-		if *self.closed { return .Err(EngineIoError.New(.Closed, "server is closed")) }
+		if *self.closed {
+			return .Err(EngineIoError.New(.Closed, "server is closed"))
+		}
 		if self.started {
 			return .Err(EngineIoError.New(.InvalidConfig, "server already started"))
 		}
@@ -140,7 +144,9 @@ def EngineIoServer {
 					}
 					.Err(_) => {
 						errs += 1
-						if errs >= 5 { break }
+						if errs >= 5 {
+							break
+						}
 						time.SleepMillis(10)
 					}
 				}
@@ -161,7 +167,9 @@ def EngineIoServer {
 
 	/// Requests a stats snapshot from the hub (returns all zeros when closed or timed out).
 	pub fun Stats(self) -> EngineIoStats {
-		if *self.closed { return HubZeroStats() }
+		if *self.closed {
+			return HubZeroStats()
+		}
 		let ch = Channel[EngineIoStats].New(1)
 		let pair = ch.Split()
 		let reply = pair.0
@@ -181,7 +189,9 @@ def EngineIoServer {
 
 	/// Idempotent shutdown: closes the listener and asks the hub to close all sessions.
 	pub fun Close(self) {
-		if *self.closed { return }
+		if *self.closed {
+			return
+		}
 		*self.closed = true
 		match self.listener {
 			.Some(l) => {

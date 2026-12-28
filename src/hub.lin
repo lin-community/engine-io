@@ -142,7 +142,14 @@ fun MakeReply(opts: EngineIoOptions, status: I64, statusText: String, contentTyp
 	}
 }
 
-fun SendRawReply(opts: EngineIoOptions, reply: Sender[HttpReply], status: I64, statusText: String, contentType: String, body: String) {
+fun SendRawReply(
+	opts: EngineIoOptions,
+	reply: Sender[HttpReply],
+	status: I64,
+	statusText: String,
+	contentType: String,
+	body: String,
+) {
 	_ = reply.TrySend(MakeReply(opts, status, statusText, contentType, body))
 }
 
@@ -189,7 +196,14 @@ fun PacketToWsOut(p: EngineIoPacket) -> WsOut {
 	}
 }
 
-fun CloseSessionHub(var state: HubState, opts: EngineIoOptions, evTx: Sender[EngineIoEvent], session: I64, reason: String, sendClosePacket: Bool) {
+fun CloseSessionHub(
+	var state: HubState,
+	opts: EngineIoOptions,
+	evTx: Sender[EngineIoEvent],
+	session: I64,
+	reason: String,
+	sendClosePacket: Bool,
+) {
 	let s = match state.sessions.Get(session) {
 		.Some(v) => v
 		.None => return
@@ -225,7 +239,9 @@ fun RevertUpgradeToPolling(var state: HubState, opts: EngineIoOptions, session: 
 		.None => return
 	}
 	let isUpgrading = HubStateIs(s, .Upgrading)
-	if !isUpgrading { return }
+	if !isUpgrading {
+		return
+	}
 	if sendClose {
 		WsOutTry(var state, session, WsOut.Close)
 	}
@@ -301,10 +317,18 @@ fun HandleHubMsg(var state: HubState, opts: EngineIoOptions, evTx: Sender[Engine
 	}
 }
 
-fun HandleCommand(var state: HubState, opts: EngineIoOptions, evTx: Sender[EngineIoEvent], cmd: EngineIoCommand, listener: net.TcpListener) -> Bool {
+fun HandleCommand(
+	var state: HubState,
+	opts: EngineIoOptions,
+	evTx: Sender[EngineIoEvent],
+	cmd: EngineIoCommand,
+	listener: net.TcpListener,
+) -> Bool {
 	match cmd {
 		.SendText{ session; text } => {
-			if state.sessions.Get(session).IsNone() { return false }
+			if state.sessions.Get(session).IsNone() {
+				return false
+			}
 			if text.Len() > opts.maxPayloadBytes {
 				CloseSessionHub(var state, opts, evTx, session, "message too large", false)
 				return false
@@ -316,14 +340,16 @@ fun HandleCommand(var state: HubState, opts: EngineIoOptions, evTx: Sender[Engin
 			if HubStateIs(s, .WebSocket) {
 				WsSendText(var state, session, "4" + text)
 			} else {
-				var sess = s
+				let sess = s
 				sess.outbox.Push(EngineIoPacket.MessageText(text))
 				state.sessions.Set(session, sess)
 			}
 			false
 		}
 		.SendBinary{ session; data } => {
-			if state.sessions.Get(session).IsNone() { return false }
+			if state.sessions.Get(session).IsNone() {
+				return false
+			}
 			if data.Len() > opts.maxPayloadBytes {
 				CloseSessionHub(var state, opts, evTx, session, "message too large", false)
 				return false
@@ -335,7 +361,7 @@ fun HandleCommand(var state: HubState, opts: EngineIoOptions, evTx: Sender[Engin
 			if HubStateIs(s, .WebSocket) {
 				WsOutTry(var state, session, WsOut.Binary(data))
 			} else {
-				var sess = s
+				let sess = s
 				sess.outbox.Push(EngineIoPacket.MessageBinary(data))
 				state.sessions.Set(session, sess)
 			}
@@ -371,11 +397,19 @@ fun HandleCommand(var state: HubState, opts: EngineIoOptions, evTx: Sender[Engin
 	}
 }
 
-fun DrainCommands(var state: HubState, opts: EngineIoOptions, evTx: Sender[EngineIoEvent], cmdRx: Receiver[EngineIoCommand], listener: net.TcpListener) -> Bool {
+fun DrainCommands(
+	var state: HubState,
+	opts: EngineIoOptions,
+	evTx: Sender[EngineIoEvent],
+	cmdRx: Receiver[EngineIoCommand],
+	listener: net.TcpListener,
+) -> Bool {
 	for true {
 		match cmdRx.TryRecv() {
 			.Ok(cmd) => {
-				if HandleCommand(var state, opts, evTx, cmd, listener) { return true }
+				if HandleCommand(var state, opts, evTx, cmd, listener) {
+					return true
+				}
 			}
 			.Empty => return false
 			.Closed => return false
@@ -461,7 +495,13 @@ fun HubTick(var state: HubState, opts: EngineIoOptions, evTx: Sender[EngineIoEve
 	}
 }
 
-pub fun HubLoop(opts: EngineIoOptions, cmdRx: Receiver[EngineIoCommand], evTx: Sender[EngineIoEvent], hubRx: Receiver[HubMsg], listener: net.TcpListener) -> Unit {
+pub fun HubLoop(
+	opts: EngineIoOptions,
+	cmdRx: Receiver[EngineIoCommand],
+	evTx: Sender[EngineIoEvent],
+	hubRx: Receiver[HubMsg],
+	listener: net.TcpListener,
+) -> Unit {
 	let sessions: Map[I64, EngineIoSession] = [:]
 	let sidToSession: Map[String, I64] = [:]
 	let pendingPoll: Map[I64, Sender[HttpReply]] = [:]
@@ -480,9 +520,11 @@ pub fun HubLoop(opts: EngineIoOptions, cmdRx: Receiver[EngineIoCommand], evTx: S
 		pollSince: pollSince
 		upgradeToken: 0
 	}
-	var running = true
+	let running = true
 	for running {
-		if DrainCommands(var state, opts, evTx, cmdRx, listener) { break }
+		if DrainCommands(var state, opts, evTx, cmdRx, listener) {
+			break
+		}
 		var closed = false
 		for true {
 			match hubRx.TryRecv() {
@@ -496,7 +538,9 @@ pub fun HubLoop(opts: EngineIoOptions, cmdRx: Receiver[EngineIoCommand], evTx: S
 				}
 			}
 		}
-		if closed { break }
+		if closed {
+			break
+		}
 		HubTick(var state, opts, evTx, HubNowMs(state))
 		match hubRx.RecvTimeoutMs(5) {
 			.Ok(msg) => {

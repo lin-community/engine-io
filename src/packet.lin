@@ -32,7 +32,9 @@ pub fun EncodePacketText(p: EngineIoPacket) -> String ! EngineIoError {
 
 /// Decodes a single Engine.IO text packet (without polling payload separators).
 pub fun DecodePacketText(s: String) -> EngineIoPacket ! EngineIoError {
-	if s.Len() == 0 { return .Err(EngineIoError.New(.Protocol, "empty packet")) }
+	if s.Len() == 0 {
+		return .Err(EngineIoError.New(.Protocol, "empty packet"))
+	}
 	let kind = s.ByteAt(0)
 	let data = s.Slice(1, s.Len())
 	match kind {
@@ -66,7 +68,9 @@ pub fun DecodePacketText(s: String) -> EngineIoPacket ! EngineIoError {
 /// Encodes a list of packets as an Engine.IO polling payload joined by `0x1e`.
 pub fun EncodePollingPayload(packets: List[EngineIoPacket]) -> String ! EngineIoError {
 	let n = packets.Len()
-	if n == 0 { return .Ok("") }
+	if n == 0 {
+		return .Ok("")
+	}
 	let sb = StringBuilder.WithCapacity(64)
 	var i: I64 = 0
 	for i < n {
@@ -92,16 +96,24 @@ pub fun EncodePollingPayload(packets: List[EngineIoPacket]) -> String ! EngineIo
 /// Decodes an Engine.IO polling payload split on `0x1e` (supports `b` base64 binary packets).
 pub fun DecodePollingPayload(body: String) -> List[EngineIoPacket] ! EngineIoError {
 	let out: List[EngineIoPacket] = []
-	if body.Len() == 0 { return .Ok(out) }
+	if body.Len() == 0 {
+		return .Ok(out)
+	}
 	let bytes = body.Bytes()
 	let total = bytes.Len()
 	var start: I64 = 0
 	var i: I64 = 0
 	for i <= total {
 		let atEnd = i == total
-		let isSep = if atEnd { true } else { bytes[i] == RECORD_SEPARATOR }
+		let isSep = if atEnd {
+			true
+		} else {
+			bytes[i] == RECORD_SEPARATOR
+		}
 		if isSep {
-			if i == start { return .Err(EngineIoError.New(.Protocol, "empty packet")) }
+			if i == start {
+				return .Err(EngineIoError.New(.Protocol, "empty packet"))
+			}
 			if bytes[start] == b'b' {
 				let b64 = String.FromBytes(bytes[start + 1..i])
 				let raw = match encoding.Base64Decode(b64) {

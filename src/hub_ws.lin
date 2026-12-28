@@ -28,7 +28,16 @@ fun RejectWsError(var state: HubState, decision: Sender[WsDecision], code: I64) 
 	RejectWsDecision(decision, r.0, r.1, r.2, r.3)
 }
 
-fun HandleWsUpgrade(var state: HubState, opts: EngineIoOptions, evTx: Sender[EngineIoEvent], req: http.Request, query: List[struct(String, String)], out: Sender[WsOut], decision: Sender[WsDecision], nowMs: I64) {
+fun HandleWsUpgrade(
+	var state: HubState,
+	opts: EngineIoOptions,
+	evTx: Sender[EngineIoEvent],
+	req: http.Request,
+	query: List[struct(String, String)],
+	out: Sender[WsOut],
+	decision: Sender[WsDecision],
+	nowMs: I64,
+) {
 	if !opts.allowWebSocket {
 		state.stats.rejectedHandshakes += 1
 		RejectWsError(var state, decision, 0)
@@ -71,7 +80,13 @@ fun HandleWsUpgrade(var state: HubState, opts: EngineIoOptions, evTx: Sender[Eng
 		let newSid = match GenerateSid() {
 			.Ok(v) => v
 			.Err(_) => {
-				RejectWsDecision(decision, 503, "Service Unavailable", "text/plain; charset=UTF-8", "sid generation failed")
+				RejectWsDecision(
+					decision,
+					503,
+					"Service Unavailable",
+					"text/plain; charset=UTF-8",
+					"sid generation failed",
+				)
 				return
 			}
 		}
@@ -127,7 +142,9 @@ fun HandleWsUpgrade(var state: HubState, opts: EngineIoOptions, evTx: Sender[Eng
 		.Full => false
 		.Closed => false
 	}
-	if !accepted { return }
+	if !accepted {
+		return
+	}
 	var sess = s
 	sess.state = .Upgrading
 	sess.upgradeSinceMs = nowMs
@@ -138,7 +155,13 @@ fun HandleWsUpgrade(var state: HubState, opts: EngineIoOptions, evTx: Sender[Eng
 	state.upgradeProbe.Set(id, .(token, false))
 }
 
-fun HandleWsInboundText(var state: HubState, opts: EngineIoOptions, evTx: Sender[EngineIoEvent], session: I64, text: String) {
+fun HandleWsInboundText(
+	var state: HubState,
+	opts: EngineIoOptions,
+	evTx: Sender[EngineIoEvent],
+	session: I64,
+	text: String,
+) {
 	let s = match state.sessions.Get(session) {
 		.Some(v) => v
 		.None => return
@@ -150,7 +173,9 @@ fun HandleWsInboundText(var state: HubState, opts: EngineIoOptions, evTx: Sender
 		}
 		return
 	}
-	if !HubStateIs(s, .Upgrading) { return }
+	if !HubStateIs(s, .Upgrading) {
+		return
+	}
 	let isProbeSeen = match state.upgradeProbe.Get(session) {
 		.Some(p) => p.1
 		.None => false
@@ -201,12 +226,20 @@ fun HandleWsInboundText(var state: HubState, opts: EngineIoOptions, evTx: Sender
 	// Any other text before upgrade completion is ignored (waiting for "5").
 }
 
-fun HandleWsInboundBinary(var state: HubState, opts: EngineIoOptions, evTx: Sender[EngineIoEvent], session: I64, data: List[U8]) {
+fun HandleWsInboundBinary(
+	var state: HubState,
+	opts: EngineIoOptions,
+	evTx: Sender[EngineIoEvent],
+	session: I64,
+	data: List[U8],
+) {
 	let s = match state.sessions.Get(session) {
 		.Some(v) => v
 		.None => return
 	}
-	if !HubStateIs(s, .WebSocket) { return }
+	if !HubStateIs(s, .WebSocket) {
+		return
+	}
 	if data.Len() > opts.maxPayloadBytes {
 		CloseSessionHub(var state, opts, evTx, session, "message too large", false)
 		return
@@ -214,7 +247,13 @@ fun HandleWsInboundBinary(var state: HubState, opts: EngineIoOptions, evTx: Send
 	EmitEvent(var state, evTx, EngineIoEvent.MessageBinary{ session: session; data: data })
 }
 
-fun HandleWsInbound(var state: HubState, opts: EngineIoOptions, evTx: Sender[EngineIoEvent], session: I64, msg: WsInbound) {
+fun HandleWsInbound(
+	var state: HubState,
+	opts: EngineIoOptions,
+	evTx: Sender[EngineIoEvent],
+	session: I64,
+	msg: WsInbound,
+) {
 	match msg {
 		.Text(text) => HandleWsInboundText(var state, opts, evTx, session, text)
 		.Binary(data) => HandleWsInboundBinary(var state, opts, evTx, session, data)
@@ -246,7 +285,13 @@ fun HandleWsOutClosed(var state: HubState, opts: EngineIoOptions, evTx: Sender[E
 
 /// Encodes a text message into a single unmasked RFC 6455 frame and fans it out to WebSocket
 /// sessions via `WsOut.PreEncoded`, while polling sessions receive normal queued packets.
-fun HandleBroadcastText(var state: HubState, opts: EngineIoOptions, evTx: Sender[EngineIoEvent], sessions: List[I64], text: String) {
+fun HandleBroadcastText(
+	var state: HubState,
+	opts: EngineIoOptions,
+	evTx: Sender[EngineIoEvent],
+	sessions: List[I64],
+	text: String,
+) {
 	if text.Len() > opts.maxPayloadBytes {
 		var bi: I64 = 0
 		for bi < sessions.Len() {
@@ -281,7 +326,7 @@ fun HandleBroadcastText(var state: HubState, opts: EngineIoOptions, evTx: Sender
 					}
 					WsOutTry(var state, sid, WsOut.PreEncoded(frame))
 				} else {
-					var sess = s
+					let sess = s
 					sess.outbox.Push(EngineIoPacket.MessageText(text))
 					state.sessions.Set(sid, sess)
 				}
@@ -294,7 +339,13 @@ fun HandleBroadcastText(var state: HubState, opts: EngineIoOptions, evTx: Sender
 
 /// Encodes a binary message into a single unmasked RFC 6455 frame and fans it out to WebSocket
 /// sessions via `WsOut.PreEncoded`, while polling sessions receive normal queued packets.
-fun HandleBroadcastBinary(var state: HubState, opts: EngineIoOptions, evTx: Sender[EngineIoEvent], sessions: List[I64], data: List[U8]) {
+fun HandleBroadcastBinary(
+	var state: HubState,
+	opts: EngineIoOptions,
+	evTx: Sender[EngineIoEvent],
+	sessions: List[I64],
+	data: List[U8],
+) {
 	if data.Len() > opts.maxPayloadBytes {
 		var bi: I64 = 0
 		for bi < sessions.Len() {
@@ -328,7 +379,7 @@ fun HandleBroadcastBinary(var state: HubState, opts: EngineIoOptions, evTx: Send
 					}
 					WsOutTry(var state, sid, WsOut.PreEncoded(frame))
 				} else {
-					var sess = s
+					let sess = s
 					sess.outbox.Push(EngineIoPacket.MessageBinary(data))
 					state.sessions.Set(sid, sess)
 				}

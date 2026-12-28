@@ -1,7 +1,7 @@
 //! Per-WebSocket-connection task:
 //! - Plain TCP sessions split via `ws.Conn.SplitPlain()` into true blocking full-duplex reader + writer
 //!   coroutines (zero 10 ms idle polling wakeups).
-//! - TLS sessions stay in a single-owner protected loop because `std.tls.TlsStream.{Read,Write}`
+//! - TLS sessions stay in a single-owner protected loop because `std.tls.Stream.{Read,Write}`
 //!   both mutate `TlsStream` state.
 //! - `core.atomic.Bool` guarantees `HubMsg.WsOutClosed` is emitted strictly once per session.
 
@@ -26,7 +26,9 @@ fun NewWsExitFlag() -> ^WsExitFlag {
 }
 
 fun EmitWsOutClosedOnce(flag: ^WsExitFlag, hubTx: Sender[HubMsg], session: I64) -> Bool {
-	if flag.sent.Swap(true) { return false }
+	if flag.sent.Swap(true) {
+		return false
+	}
 	_ = hubTx.TrySend(HubMsg.WsOutClosed{ session: session })
 	true
 }
@@ -39,7 +41,13 @@ fun SendWsInboundClosedNonBlocking(hubTx: Sender[HubMsg], session: I64, reason: 
 	_ = hubTx.TrySend(HubMsg.WsInbound{ session: session; msg: WsInbound.Closed(reason) })
 }
 
-fun RunWsTaskSplitPlain(var conn: ws.Conn, writer: ws.ConnWriter, session: I64, hubTx: Sender[HubMsg], outRx: Receiver[WsOut]) -> Unit {
+fun RunWsTaskSplitPlain(
+	var conn: ws.Conn,
+	writer: ws.ConnWriter,
+	session: I64,
+	hubTx: Sender[HubMsg],
+	outRx: Receiver[WsOut],
+) -> Unit {
 	conn.SetReadTimeoutMs(0)
 	let exitFlag = NewWsExitFlag()
 	let readerConn = conn
@@ -180,7 +188,9 @@ fun RunWsTaskSingleOwner(var conn: ws.Conn, session: I64, hubTx: Sender[HubMsg],
 								running = false
 							}
 						}
-						if !running { break }
+						if !running {
+							break
+						}
 					}
 					.Empty => break
 					.Closed => {
@@ -204,7 +214,7 @@ pub fun RunWsTask(var conn: ws.Conn, session: I64, hubTx: Sender[HubMsg], outRx:
 	}
 }
 
-fun WriteAllTls(var stream: tls.TlsStream, data: Slice[U8]) -> Unit ! io.IoError {
+fun WriteAllTls(var stream: tls.Stream, data: Slice[U8]) -> Unit ! io.IoError {
 	let total = data.Len()
 	var off: I64 = 0
 	for off < total {
@@ -220,7 +230,7 @@ fun WriteAllTls(var stream: tls.TlsStream, data: Slice[U8]) -> Unit ! io.IoError
 	.Ok(.())
 }
 
-fun SendTlsServerFrame(var stream: tls.TlsStream, opcode: ws.Opcode, payload: Slice[U8]) -> Unit ! String {
+fun SendTlsServerFrame(var stream: tls.Stream, opcode: ws.Opcode, payload: Slice[U8]) -> Unit ! String {
 	let dst: List[U8] = []
 	match ws.EncodeServerFrameInto(dst, opcode, payload) {
 		.Ok(_) => {}
@@ -233,7 +243,9 @@ fun SendTlsServerFrame(var stream: tls.TlsStream, opcode: ws.Opcode, payload: Sl
 }
 
 fun CompactTlsReadBuf(readBuf: List[U8], readPos: I64) -> struct(List[U8], I64) {
-	if readPos <= 0 { return .(readBuf, readPos) }
+	if readPos <= 0 {
+		return .(readBuf, readPos)
+	}
 	let total = readBuf.Len()
 	if readPos >= total {
 		readBuf.Clear()
@@ -247,7 +259,7 @@ fun CompactTlsReadBuf(readBuf: List[U8], readPos: I64) -> struct(List[U8], I64) 
 	.(readBuf, readPos)
 }
 
-fun DrainTlsWsOut(var stream: tls.TlsStream, session: I64, hubTx: Sender[HubMsg], outRx: Receiver[WsOut]) -> Bool {
+fun DrainTlsWsOut(var stream: tls.Stream, session: I64, hubTx: Sender[HubMsg], outRx: Receiver[WsOut]) -> Bool {
 	for true {
 		match outRx.TryRecv() {
 			.Ok(out) => {
@@ -301,12 +313,23 @@ fun DrainTlsWsOut(var stream: tls.TlsStream, session: I64, hubTx: Sender[HubMsg]
 
 /// Runs a TLS-backed WebSocket session in a single-owner protected loop (`TlsStream` is never
 /// shared concurrently across coroutines).
-pub fun RunWsTlsTask(var stream: tls.TlsStream, req: http.Request, leftover: List[U8], maxFrameBytes: I64, session: I64, hubTx: Sender[HubMsg], outRx: Receiver[WsOut]) -> Unit {
+pub fun RunWsTlsTask(
+	var stream: tls.Stream,
+	req: http.Request,
+	leftover: List[U8],
+	maxFrameBytes: I64,
+	session: I64,
+	hubTx: Sender[HubMsg],
+	outRx: Receiver[WsOut],
+) -> Unit {
 	let exitFlag = NewWsExitFlag()
 	let respWire = match ws.UpgradeRequest(req) {
 		.Ok(w) => w
 		.Err(_) => {
-			_ = WriteAllTls(var stream, "HTTP/1.1 400 Bad Request\r\nSec-WebSocket-Version: 13\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".Bytes())
+			_ = WriteAllTls(
+				var stream,
+				"HTTP/1.1 400 Bad Request\r\nSec-WebSocket-Version: 13\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".Bytes(),
+			)
 			stream.Close()
 			SendWsInboundClosedNonBlocking(hubTx, session, "handshake failed")
 			_ = EmitWsOutClosedOnce(exitFlag, hubTx, session)

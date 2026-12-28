@@ -32,10 +32,14 @@ def EngineIoPacket: Eq {
 			}
 			.MessageBinary(a) => match other {
 				.MessageBinary(b) => {
-					if a.Len() != b.Len() { return false }
+					if a.Len() != b.Len() {
+						return false
+					}
 					var i: I64 = 0
 					for i < a.Len() {
-						if a[i] != b[i] { return false }
+						if a[i] != b[i] {
+							return false
+						}
 						i += 1
 					}
 					true
@@ -85,12 +89,12 @@ fun OkPackets(t: ^testing.Test, r: List[EngineIoPacket] ! EngineIoError, what: S
 	}
 }
 
-fun OkJson(t: ^testing.Test, r: json.JsonValue ! json.JsonError, what: String) -> json.JsonValue {
+fun OkJson(t: ^testing.Test, r: json.Value ! json.JsonError, what: String) -> json.Value {
 	match r {
 		.Ok(v) => v
 		.Err(e) => {
 			t.Fail(what + ": " + e.ToString())
-			json.JsonValue.Null
+			json.Value.Null
 		}
 	}
 }
@@ -105,7 +109,7 @@ fun TestPacketEncodeTextGolden(t: ^testing.Test) {
 	t.Equal(OkStr(t, EncodePacketText(EngineIoPacket.Ping("probe")), "encode"), "2probe")
 	t.Equal(OkStr(t, EncodePacketText(EngineIoPacket.Pong("probe")), "encode"), "3probe")
 	t.Equal(OkStr(t, EncodePacketText(EngineIoPacket.MessageText("hello")), "encode"), "4hello")
-	t.Equal(OkStr(t, EncodePacketText(EngineIoPacket.Open("{\"sid\":\"x\"}")), "encode"), "0{\"sid\":\"x\"}")
+	t.Equal(OkStr(t, EncodePacketText(EngineIoPacket.Open(#"{"sid":"x"}"#)), "encode"), #"0{"sid":"x"}"#)
 	t.Equal(OkStr(t, EncodePacketText(EngineIoPacket.Close), "encode"), "1")
 	t.Equal(OkStr(t, EncodePacketText(EngineIoPacket.Upgrade), "encode"), "5")
 	t.Equal(OkStr(t, EncodePacketText(EngineIoPacket.Noop), "encode"), "6")
@@ -121,7 +125,7 @@ fun TestPacketDecodeTextGolden(t: ^testing.Test) {
 	t.Equal(OkPacket(t, DecodePacketText("2probe"), "decode"), EngineIoPacket.Ping("probe"))
 	t.Equal(OkPacket(t, DecodePacketText("3probe"), "decode"), EngineIoPacket.Pong("probe"))
 	t.Equal(OkPacket(t, DecodePacketText("4hello"), "decode"), EngineIoPacket.MessageText("hello"))
-	t.Equal(OkPacket(t, DecodePacketText("0{\"sid\":\"x\"}"), "decode"), EngineIoPacket.Open("{\"sid\":\"x\"}"))
+	t.Equal(OkPacket(t, DecodePacketText(#"0{"sid":"x"}"#), "decode"), EngineIoPacket.Open(#"{"sid":"x"}"#))
 	t.Equal(OkPacket(t, DecodePacketText("1"), "decode"), EngineIoPacket.Close)
 	t.Equal(OkPacket(t, DecodePacketText("5"), "decode"), EngineIoPacket.Upgrade)
 	t.Equal(OkPacket(t, DecodePacketText("6"), "decode"), EngineIoPacket.Noop)
@@ -145,9 +149,16 @@ fun AssertDecodeErr(t: ^testing.Test, input: String, expected: String) {
 
 @Test
 fun TestPollingPayloadGolden(t: ^testing.Test) {
-	let a: List[EngineIoPacket] = [EngineIoPacket.MessageText("hello"), EngineIoPacket.Ping(""), EngineIoPacket.MessageText("world")]
+	let a: List[EngineIoPacket] = [
+		EngineIoPacket.MessageText("hello"),
+		EngineIoPacket.Ping(""),
+		EngineIoPacket.MessageText("world"),
+	]
 	t.Equal(OkStr(t, EncodePollingPayload(a), "payload a"), "4hello\x1E2\x1E4world")
-	let b: List[EngineIoPacket] = [EngineIoPacket.MessageText("hello"), EngineIoPacket.MessageBinary([1, 2, 3, 4])]
+	let b: List[EngineIoPacket] = [
+		EngineIoPacket.MessageText("hello"),
+		EngineIoPacket.MessageBinary([1, 2, 3, 4]),
+	]
 	t.Equal(OkStr(t, EncodePollingPayload(b), "payload b"), "4hello\x1EbAQIDBA==")
 	let empty: List[EngineIoPacket] = []
 	t.Equal(OkStr(t, EncodePollingPayload(empty), "payload empty"), "")
@@ -155,7 +166,11 @@ fun TestPollingPayloadGolden(t: ^testing.Test) {
 
 @Test
 fun TestPollingPayloadDecode(t: ^testing.Test) {
-	let a: List[EngineIoPacket] = [EngineIoPacket.MessageText("hello"), EngineIoPacket.Ping(""), EngineIoPacket.MessageText("world")]
+	let a: List[EngineIoPacket] = [
+		EngineIoPacket.MessageText("hello"),
+		EngineIoPacket.Ping(""),
+		EngineIoPacket.MessageText("world"),
+	]
 	let aBody = OkStr(t, EncodePollingPayload(a), "payload a")
 	let aDecoded = OkPackets(t, DecodePollingPayload(aBody), "decode a")
 	t.Equal(aDecoded.Len(), 3)
@@ -163,7 +178,10 @@ fun TestPollingPayloadDecode(t: ^testing.Test) {
 	t.Equal(aDecoded[1], EngineIoPacket.Ping(""))
 	t.Equal(aDecoded[2], EngineIoPacket.MessageText("world"))
 
-	let b: List[EngineIoPacket] = [EngineIoPacket.MessageText("hello"), EngineIoPacket.MessageBinary([1, 2, 3, 4])]
+	let b: List[EngineIoPacket] = [
+		EngineIoPacket.MessageText("hello"),
+		EngineIoPacket.MessageBinary([1, 2, 3, 4]),
+	]
 	let bBody = OkStr(t, EncodePollingPayload(b), "payload b")
 	let bDecoded = OkPackets(t, DecodePollingPayload(bBody), "decode b")
 	t.Equal(bDecoded.Len(), 2)
@@ -213,7 +231,7 @@ fun TestPollingBinaryRoundTrip(t: ^testing.Test) {
 		let w = rng.NextU64()
 		var j: I64 = 0
 		for j < 8 {
-			raw.Push((w >> j as U64 * 8u64 & 0xFFu64) as U8)
+			raw.Push(((w >> (j as U64 * 8u64)) & 0xFFu64) as U8)
 			j += 1
 		}
 		i += 1
@@ -322,9 +340,15 @@ fun TestSessionSidAndOpenPayload(t: ^testing.Test) {
 
 	let opts = EngineIoOptions.Default()
 	let up: List[String] = ["websocket"]
-	t.Equal(BuildOpenPayload(opts, "abc", up), "{\"sid\":\"abc\",\"upgrades\":[\"websocket\"],\"pingInterval\":25000,\"pingTimeout\":20000,\"maxPayload\":1000000}")
+	t.Equal(
+		BuildOpenPayload(opts, "abc", up),
+		#"{"sid":"abc","upgrades":["websocket"],"pingInterval":25000,"pingTimeout":20000,"maxPayload":1000000}"#,
+	)
 	let emptyUp: List[String] = []
-	t.Equal(BuildOpenPayload(opts, "abc", emptyUp), "{\"sid\":\"abc\",\"upgrades\":[],\"pingInterval\":25000,\"pingTimeout\":20000,\"maxPayload\":1000000}")
+	t.Equal(
+		BuildOpenPayload(opts, "abc", emptyUp),
+		#"{"sid":"abc","upgrades":[],"pingInterval":25000,"pingTimeout":20000,"maxPayload":1000000}"#,
+	)
 
 	let sPoll = EngineIoSession.New(1, "sid1", .Polling, 1234)
 	t.Assert(sPoll.state == .Polling, "polling session initial state")
@@ -447,11 +471,11 @@ fun TestErrorResponseJson(t: ^testing.Test) {
 	t.Equal(ErrorMessage(4), "Forbidden")
 	t.Equal(ErrorMessage(5), "Unsupported protocol version")
 
-	let inj = ErrorResponse(3, "bad \"quote\"\\x")
+	let inj = ErrorResponse(3, #"bad "quote"\x"#)
 	match OkJson(t, json.Parse(inj.3), "escaped error json") {
 		.Obj(m) => {
 			match m.Get("message") {
-				.Some(.Str(s)) => t.Equal(s, "bad \"quote\"\\x")
+				.Some(.Str(s)) => t.Equal(s, #"bad "quote"\x"#)
 				_ => t.Fail("escaped message missing")
 			}
 		}
@@ -459,8 +483,14 @@ fun TestErrorResponseJson(t: ^testing.Test) {
 	}
 }
 
-fun LoopbackRead(raw: List[U8], maxHeader: I64, maxBody: I64, readTimeoutMs: I64, holdMs: I64) -> HttpHead ! EngineIoError {
-	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+fun LoopbackRead(
+	raw: List[U8],
+	maxHeader: I64,
+	maxBody: I64,
+	readTimeoutMs: I64,
+	holdMs: I64,
+) -> HttpHead ! EngineIoError {
+	let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => return .Err(EngineIoError.New(.Io, "listen failed: " + e.ToString()))
 	}

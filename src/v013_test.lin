@@ -31,7 +31,7 @@ fun DerWrap(tag: U8, body: Slice[U8]) -> List[U8] {
 		out.Push(n as U8)
 	} else {
 		out.Push(0x82u8)
-		out.Push((n >> 8 & 0xFF) as U8)
+		out.Push(((n >> 8) & 0xFF) as U8)
 		out.Push((n & 0xFF) as U8)
 	}
 	DerPush(out, body)
@@ -44,7 +44,11 @@ fun EncodePemCert(der: Slice[U8]) -> String {
 	sb.Append("-----BEGIN CERTIFICATE-----\n")
 	var off: I64 = 0
 	for off < b64.Len() {
-		let end = if off + 64 < b64.Len() { off + 64 } else { b64.Len() }
+		let end = if off + 64 < b64.Len() {
+			off + 64
+		} else {
+			b64.Len()
+		}
 		sb.Append(b64[off..end])
 		sb.Append("\n")
 		off = end
@@ -54,7 +58,7 @@ fun EncodePemCert(der: Slice[U8]) -> String {
 }
 
 /// Builds a self-signed Ed25519 X.509 v3 cert for `localhost` / `127.0.0.1` (valid 2020..2035).
-fun BuildSelfSignedTlsTestCert() -> struct(tls.TlsServerConfig, List[U8], String) {
+fun BuildSelfSignedTlsTestCert() -> struct(tls.ServerConfig, List[U8], String) {
 	var seed: Array[U8, 32] = Array.Zero()
 	seed[0] = 0x13u8
 	seed[1] = 0x37u8
@@ -113,7 +117,7 @@ fun BuildSelfSignedTlsTestCert() -> struct(tls.TlsServerConfig, List[U8], String
 	DerPush(certBody, DerWrap(0x03u8, sigBits.AsSlice()).AsSlice())
 	let certDer = DerWrap(0x30u8, certBody.AsSlice())
 	let certPem = EncodePemCert(certDer.AsSlice())
-	let cfg = tls.TlsServerConfig{
+	let cfg = tls.ServerConfig{
 		certChainDer: [certDer]
 		privateKey: .Some(crypto.PrivateKey.Ed25519(seed))
 		alpn: ["http/1.1"]
@@ -135,13 +139,13 @@ fun RawHttpsGet(port: I64, path: String, rootCertDer: List[U8]) -> struct(I64, S
 			return .(0, "")
 		}
 	}
-	let cfg = tls.TlsConfig{
+	let cfg = tls.Config{
 		serverName: "127.0.0.1"
 		alpn: ["http/1.1"]
 		customRoots: [rootCert]
 		insecureSkipVerify: false
 	}
-	var ts = match tls.TlsStream.ConnectWith(tcp, cfg) {
+	var ts = match tls.Stream.ConnectWith(tcp, cfg) {
 		.Ok(s) => s
 		.Err(_) => return .(0, "")
 	}
@@ -152,7 +156,9 @@ fun RawHttpsGet(port: I64, path: String, rootCertDer: List[U8]) -> struct(I64, S
 	for off < reqBytes.Len() {
 		match ts.Write(reqBytes[off..reqBytes.Len()]) {
 			.Ok(n) => {
-				if n <= 0 { break }
+				if n <= 0 {
+					break
+				}
 				off += n
 			}
 			.Err(_) => break
@@ -162,13 +168,17 @@ fun RawHttpsGet(port: I64, path: String, rootCertDer: List[U8]) -> struct(I64, S
 	for {
 		match ts.Read(buf, 4096) {
 			.Ok(n) => {
-				if n == 0 { break }
+				if n == 0 {
+					break
+				}
 			}
 			.Err(_) => break
 		}
 	}
 	ts.Close()
-	if buf.Len() == 0 { return .(0, "") }
+	if buf.Len() == 0 {
+		return .(0, "")
+	}
 	let parsed = ParseHttpResponseRaw(String.FromBytes(buf.AsSlice()))
 	.(parsed.0, parsed.2)
 }
@@ -210,14 +220,20 @@ fun WaitConnectedSession(t: ^testing.Test, evRx: Receiver[EngineIoEvent], label:
 }
 
 fun ExtractSidFromOpen(openText: String) -> String {
-	if !openText.StartsWith("0") { return "" }
-	let key = "\"sid\":\""
+	if !openText.StartsWith("0") {
+		return ""
+	}
+	let key = #""sid":""#
 	let idx = openText.IndexOf(key) ?? -1
-	if idx < 0 { return "" }
+	if idx < 0 {
+		return ""
+	}
 	let start = idx + key.Len()
 	let rest = openText.Slice(start, openText.Len())
 	let end = rest.IndexOf("\"") ?? -1
-	if end < 0 { return "" }
+	if end < 0 {
+		return ""
+	}
 	rest.Slice(0, end)
 }
 
@@ -243,7 +259,7 @@ fun TestWsDualCoroutinePushLatencyAndCleanExit(t: ^testing.Test) {
 	}
 	client.SetReadTimeoutMs(3000)
 	match client.ReadEvent() {
-		.Ok(.Text(open)) => t.Assert(open.StartsWith("0{\"sid\":"), "expected open packet, got: " + open)
+		.Ok(.Text(open)) => t.Assert(open.StartsWith(#"0{"sid":"#), "expected open packet, got: " + open)
 		_ => {
 			t.Fail("failed to read open packet")
 			client.Shutdown()
@@ -376,7 +392,7 @@ fun TestWsSimultaneousCloseEmitsWsOutClosedOnceRace(t: ^testing.Test) {
 			"ok"
 		}
 		let url = "ws://127.0.0.1:" + port.ToString() + "/socket.io/?EIO=4&transport=websocket"
-		var client = match ws.Connect(url) {
+		let client = match ws.Connect(url) {
 			.Ok(c) => c
 			.Err(e) => {
 				t.Fail("ws.Connect failed: " + e.ToString())
@@ -546,7 +562,7 @@ fun TestListenTlsSelfSignedLoopbackAndPlaintextReject(t: ^testing.Test) {
 	// 2. Valid HTTPS polling handshake succeeds.
 	let httpsOpen = RawHttpsGet(port, "/socket.io/?EIO=4&transport=polling", certDer)
 	t.Equal(httpsOpen.0, 200)
-	t.Assert(httpsOpen.1.StartsWith("0{\"sid\":"), "expected HTTPS polling open packet, got: " + httpsOpen.1)
+	t.Assert(httpsOpen.1.StartsWith(#"0{"sid":"#), "expected HTTPS polling open packet, got: " + httpsOpen.1)
 
 	// 3. Valid WSS client connects, exchanges text + binary messages, and closes cleanly.
 	let wssUrl = "wss://127.0.0.1:" + port.ToString() + "/socket.io/?EIO=4&transport=websocket"
@@ -559,7 +575,7 @@ fun TestListenTlsSelfSignedLoopbackAndPlaintextReject(t: ^testing.Test) {
 		}
 	}
 	match client.ReadEvent() {
-		.Ok(.Text(open)) => t.Assert(open.StartsWith("0{\"sid\":"), "expected WSS open packet, got: " + open)
+		.Ok(.Text(open)) => t.Assert(open.StartsWith(#"0{"sid":"#), "expected WSS open packet, got: " + open)
 		_ => {
 			t.Fail("failed to read WSS open packet")
 			client.Shutdown()

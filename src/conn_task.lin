@@ -17,7 +17,14 @@ fun ReqHasUpgradeWebsocket(req: http.Request) -> Bool {
 	}
 }
 
-fun WriteConnErrorWire(var conn: WireConn, opts: EngineIoOptions, status: I64, statusText: String, contentType: String, body: String) {
+fun WriteConnErrorWire(
+	var conn: WireConn,
+	opts: EngineIoOptions,
+	status: I64,
+	statusText: String,
+	contentType: String,
+	body: String,
+) {
 	_ = WriteHttpResponseTo(var conn, status, statusText, contentType, CorsHeaders(opts), body)
 }
 
@@ -29,7 +36,13 @@ fun WsMaxFrameBytes(opts: EngineIoOptions) -> I64 {
 	}
 }
 
-fun HandleWsConnWire(var conn: WireConn, opts: EngineIoOptions, head: HttpHead, params: List[struct(String, String)], hubTx: Sender[HubMsg]) -> Unit {
+fun HandleWsConnWire(
+	var conn: WireConn,
+	opts: EngineIoOptions,
+	head: HttpHead,
+	params: List[struct(String, String)],
+	hubTx: Sender[HubMsg],
+) -> Unit {
 	let outCh = Channel[WsOut].New(256)
 	let outPair = outCh.Split()
 	let outTx = outPair.0
@@ -71,7 +84,15 @@ fun HandleWsConnWire(var conn: WireConn, opts: EngineIoOptions, head: HttpHead, 
 						}
 						.Tls(ts) => {
 							var tlsStream = ts
-							RunWsTlsTask(var tlsStream, head.req, head.leftover, WsMaxFrameBytes(opts), session, hubTx, outRx)
+							RunWsTlsTask(
+								var tlsStream,
+								head.req,
+								head.leftover,
+								WsMaxFrameBytes(opts),
+								session,
+								hubTx,
+								outRx,
+							)
 						}
 					}
 				}
@@ -93,7 +114,14 @@ fun ConnTaskWire(var conn: WireConn, opts: EngineIoOptions, hubTx: Sender[HubMsg
 		.Err(e) => {
 			match e.kind {
 				.TooLarge => {
-					WriteConnErrorWire(var conn, opts, 413, "Payload Too Large", "text/plain; charset=UTF-8", "payload too large")
+					WriteConnErrorWire(
+						var conn,
+						opts,
+						413,
+						"Payload Too Large",
+						"text/plain; charset=UTF-8",
+						"payload too large",
+					)
 				}
 				.BadRequest => {
 					let r = ErrorResponse(3, ErrorMessage(3))
@@ -111,7 +139,11 @@ fun ConnTaskWire(var conn: WireConn, opts: EngineIoOptions, hubTx: Sender[HubMsg
 		return
 	}
 	if head.req.method == "OPTIONS" {
-		let extra: List[struct(String, String)] = [.("Access-Control-Allow-Methods", "GET,POST"), .("Access-Control-Allow-Headers", "content-type"), .("Access-Control-Max-Age", "0")]
+		let extra: List[struct(String, String)] = [
+			.("Access-Control-Allow-Methods", "GET,POST"),
+			.("Access-Control-Allow-Headers", "content-type"),
+			.("Access-Control-Max-Age", "0"),
+		]
 		let cors = CorsHeaders(opts)
 		var ci: I64 = 0
 		for ci < cors.Len() {
@@ -134,7 +166,14 @@ fun ConnTaskWire(var conn: WireConn, opts: EngineIoOptions, hubTx: Sender[HubMsg
 	let waitMs = opts.pollingHoldMs + opts.httpReadTimeoutMs + 1000
 	match replyRx.RecvTimeoutMs(waitMs) {
 		.Ok(reply) => {
-			_ = WriteHttpResponseTo(var conn, reply.status, reply.statusText, reply.contentType, reply.extraHeaders, reply.body)
+			_ = WriteHttpResponseTo(
+				var conn,
+				reply.status,
+				reply.statusText,
+				reply.contentType,
+				reply.extraHeaders,
+				reply.body,
+			)
 		}
 		.Empty => {
 			WriteConnErrorWire(var conn, opts, 503, "Service Unavailable", "text/plain; charset=UTF-8", "timeout")
@@ -152,10 +191,15 @@ pub fun ConnTask(stream0: net.TcpStream, opts: EngineIoOptions, hubTx: Sender[Hu
 }
 
 /// Completes a native `std.tls` server handshake on `stream0` and handles HTTP polling or WSS upgrade.
-pub fun TlsConnTask(stream0: net.TcpStream, cfg: tls.TlsServerConfig, opts: EngineIoOptions, hubTx: Sender[HubMsg]) -> Unit {
+pub fun TlsConnTask(
+	stream0: net.TcpStream,
+	cfg: tls.ServerConfig,
+	opts: EngineIoOptions,
+	hubTx: Sender[HubMsg],
+) -> Unit {
 	var tcp = stream0
 	tcp.SetReadTimeout(time.Duration.FromMillis(opts.httpReadTimeoutMs))
-	let tlsStream = match tls.TlsStream.AcceptWith(tcp, cfg) {
+	let tlsStream = match tls.Stream.AcceptWith(tcp, cfg) {
 		.Ok(s) => s
 		.Err(_) => {
 			tcp.Close()

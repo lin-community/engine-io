@@ -28,7 +28,13 @@ fun StartTestServer(opts: EngineIoOptions) -> struct(EngineIoServer, I64) {
 	.(server, server.Port())
 }
 
-fun RawHttpEx(port: I64, method: String, path: String, headers: List[struct(String, String)], body: String) -> struct(I64, Map[String, String], String) {
+fun RawHttpEx(
+	port: I64,
+	method: String,
+	path: String,
+	headers: List[struct(String, String)],
+	body: String,
+) -> struct(I64, Map[String, String], String) {
 	let emptyHeaders: Map[String, String] = [:]
 	let addr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), port as U16)
 	var stream = match net.TcpStream.Connect(addr) {
@@ -93,7 +99,9 @@ fun RawHttpEx(port: I64, method: String, path: String, headers: List[struct(Stri
 		}
 	}
 	stream.Close()
-	if buf.Len() == 0 { return .(0, emptyHeaders, "") }
+	if buf.Len() == 0 {
+		return .(0, emptyHeaders, "")
+	}
 	let raw = String.FromBytes(buf.AsSlice())
 	ParseHttpResponseRaw(raw)
 }
@@ -106,7 +114,9 @@ fun RawHttp(port: I64, method: String, path: String, body: String) -> struct(I64
 fun ParseHttpResponseRaw(raw: String) -> struct(I64, Map[String, String], String) {
 	let headers: Map[String, String] = [:]
 	let sep = raw.IndexOf("\r\n\r\n") ?? -1
-	if sep < 0 { return .(0, headers, raw) }
+	if sep < 0 {
+		return .(0, headers, raw)
+	}
 	let head = raw.Slice(0, sep)
 	let body = raw.Slice(sep + 4, raw.Len())
 	let lines = head.Split("\r\n")
@@ -144,12 +154,12 @@ fun ParseHttpResponseRaw(raw: String) -> struct(I64, Map[String, String], String
 	.(status, headers, body)
 }
 
-fun ServerJsonValue(t: ^testing.Test, src: String) -> json.JsonValue {
+fun ServerJsonValue(t: ^testing.Test, src: String) -> json.Value {
 	match json.Parse(src) {
 		.Ok(v) => v
 		.Err(e) => {
 			t.Fail("json parse failed: " + e.ToString() + " src=" + src)
-			json.JsonValue.Null
+			json.Value.Null
 		}
 	}
 }
@@ -245,7 +255,12 @@ fun SpawnHttpGet(port: I64, path: String) -> Receiver[struct(I64, String)] {
 	rx
 }
 
-fun WaitHttpPair(t: ^testing.Test, rx: Receiver[struct(I64, String)], timeoutMs: I64, what: String) -> struct(I64, String) {
+fun WaitHttpPair(
+	t: ^testing.Test,
+	rx: Receiver[struct(I64, String)],
+	timeoutMs: I64,
+	what: String,
+) -> struct(I64, String) {
 	match rx.RecvTimeoutMs(timeoutMs) {
 		.Ok(v) => v
 		.Empty => {
@@ -287,7 +302,7 @@ fun WsConnectLoopback(t: ^testing.Test, port: I64, query: String) -> ws.Conn {
 @Test
 fun TestPollingHandshake(t: ^testing.Test) {
 	let srv = StartTestServer(EngineIoOptions.Default())
-	var server = srv.0
+	let server = srv.0
 	let port = srv.1
 	let r = RawHttp(port, "GET", "/socket.io/?EIO=4&transport=polling", "")
 	t.Equal(r.0, 200)
@@ -345,7 +360,7 @@ fun TestPollingHandshake(t: ^testing.Test) {
 @Test
 fun TestHandshakeErrors(t: ^testing.Test) {
 	let srv = StartTestServer(EngineIoOptions.Default())
-	var server = srv.0
+	let server = srv.0
 	let port = srv.1
 	let r0 = RawHttp(port, "GET", "/socket.io/?EIO=4&transport=foo", "")
 	t.Equal(r0.0, 400)
@@ -386,7 +401,7 @@ fun TestHandshakeErrors(t: ^testing.Test) {
 fun TestPollingPostAndGet(t: ^testing.Test) {
 	let opts = EngineIoOptions{ pollingHoldMs: 500 }
 	let srv = StartTestServer(opts)
-	var server = srv.0
+	let server = srv.0
 	let port = srv.1
 	let hs = DoPollingHandshake(t, server, port)
 	let session = hs.0
@@ -428,7 +443,7 @@ fun TestPollingPostAndGet(t: ^testing.Test) {
 fun TestPollingHoldNoop(t: ^testing.Test) {
 	let opts = EngineIoOptions{ pollingHoldMs: 100 }
 	let srv = StartTestServer(opts)
-	var server = srv.0
+	let server = srv.0
 	let port = srv.1
 	let hs = DoPollingHandshake(t, server, port)
 	let sid = hs.1
@@ -445,7 +460,7 @@ fun TestPollingHoldNoop(t: ^testing.Test) {
 @Test
 fun TestPollingBinaryBothWays(t: ^testing.Test) {
 	let srv = StartTestServer(EngineIoOptions.Default())
-	var server = srv.0
+	let server = srv.0
 	let port = srv.1
 	let hs = DoPollingHandshake(t, server, port)
 	let session = hs.0
@@ -481,7 +496,7 @@ fun TestPollingBinaryBothWays(t: ^testing.Test) {
 fun TestPollingPayloadTooLarge(t: ^testing.Test) {
 	let opts = EngineIoOptions{ maxPayloadBytes: 1024; maxHttpBodyBytes: 2000 }
 	let srv = StartTestServer(opts)
-	var server = srv.0
+	let server = srv.0
 	let port = srv.1
 	let hs = DoPollingHandshake(t, server, port)
 	let sid = hs.1
@@ -506,7 +521,7 @@ fun TestPollingPayloadTooLarge(t: ^testing.Test) {
 @Test
 fun TestPollingBadPayloadClosesSession(t: ^testing.Test) {
 	let srv = StartTestServer(EngineIoOptions.Default())
-	var server = srv.0
+	let server = srv.0
 	let port = srv.1
 	let hs = DoPollingHandshake(t, server, port)
 	let sid = hs.1
@@ -526,7 +541,7 @@ fun TestPollingBadPayloadClosesSession(t: ^testing.Test) {
 fun TestPollingConcurrentGet(t: ^testing.Test) {
 	let opts = EngineIoOptions{ pollingHoldMs: 1000 }
 	let srv = StartTestServer(opts)
-	var server = srv.0
+	let server = srv.0
 	let port = srv.1
 	let hs = DoPollingHandshake(t, server, port)
 	let session = hs.0
@@ -551,7 +566,7 @@ fun TestPollingConcurrentGet(t: ^testing.Test) {
 fun TestHeartbeatPingPong(t: ^testing.Test) {
 	let opts = EngineIoOptions{ pingIntervalMs: 100; pingTimeoutMs: 300 }
 	let srv = StartTestServer(opts)
-	var server = srv.0
+	let server = srv.0
 	let port = srv.1
 	let hs = DoPollingHandshake(t, server, port)
 	let sid = hs.1
@@ -580,7 +595,7 @@ fun TestHeartbeatPingPong(t: ^testing.Test) {
 fun TestHeartbeatPingTimeout(t: ^testing.Test) {
 	let opts = EngineIoOptions{ pingIntervalMs: 100; pingTimeoutMs: 300 }
 	let srv = StartTestServer(opts)
-	var server = srv.0
+	let server = srv.0
 	let port = srv.1
 	let hs = DoPollingHandshake(t, server, port)
 	let sid = hs.1
@@ -606,7 +621,7 @@ fun TestHeartbeatPingTimeout(t: ^testing.Test) {
 @Test
 fun TestWsDirectConnect(t: ^testing.Test) {
 	let srv = StartTestServer(EngineIoOptions.Default())
-	var server = srv.0
+	let server = srv.0
 	let port = srv.1
 	var c = WsConnectLoopback(t, port, "EIO=4&transport=websocket")
 	c.SetReadTimeoutMs(3000)
@@ -701,7 +716,7 @@ fun TestWsDirectConnect(t: ^testing.Test) {
 @Test
 fun TestWsUpgradeFromPolling(t: ^testing.Test) {
 	let srv = StartTestServer(EngineIoOptions.Default())
-	var server = srv.0
+	let server = srv.0
 	let port = srv.1
 	let hs = DoPollingHandshake(t, server, port)
 	let session = hs.0
@@ -753,7 +768,7 @@ fun TestWsUpgradeFromPolling(t: ^testing.Test) {
 fun TestUpgradeTimeoutStaysPolling(t: ^testing.Test) {
 	let opts = EngineIoOptions{ upgradeTimeoutMs: 100 }
 	let srv = StartTestServer(opts)
-	var server = srv.0
+	let server = srv.0
 	let port = srv.1
 	let hs = DoPollingHandshake(t, server, port)
 	let session = hs.0
@@ -792,7 +807,7 @@ fun TestUpgradeTimeoutStaysPolling(t: ^testing.Test) {
 @Test
 fun TestWsInvalidSid(t: ^testing.Test) {
 	let srv = StartTestServer(EngineIoOptions.Default())
-	var server = srv.0
+	let server = srv.0
 	let port = srv.1
 	let url = "ws://127.0.0.1:" + port.ToString() + "/socket.io/?EIO=4&transport=websocket&sid=unknown"
 	match ws.Connect(url) {
@@ -806,7 +821,12 @@ fun TestWsInvalidSid(t: ^testing.Test) {
 		}
 	}
 	// Verify the wire-level rejection status is 400 with Engine.IO code 1.
-	let headers: List[struct(String, String)] = [.("Upgrade", "websocket"), .("Connection", "Upgrade"), .("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="), .("Sec-WebSocket-Version", "13")]
+	let headers: List[struct(String, String)] = [
+		.("Upgrade", "websocket"),
+		.("Connection", "Upgrade"),
+		.("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+		.("Sec-WebSocket-Version", "13"),
+	]
 	let raw = RawHttpEx(port, "GET", "/socket.io/?EIO=4&transport=websocket&sid=unknown", headers, "")
 	t.Equal(raw.0, 400)
 	AssertErrorBody(t, raw.2, 1, "Session ID unknown")
@@ -817,7 +837,7 @@ fun TestWsInvalidSid(t: ^testing.Test) {
 fun TestMaxSessions(t: ^testing.Test) {
 	let opts = EngineIoOptions{ maxSessions: 1 }
 	let srv = StartTestServer(opts)
-	var server = srv.0
+	let server = srv.0
 	let port = srv.1
 	let hs = DoPollingHandshake(t, server, port)
 	let r = RawHttp(port, "GET", "/socket.io/?EIO=4&transport=polling", "")
@@ -833,7 +853,7 @@ fun TestMaxSessions(t: ^testing.Test) {
 @Test
 fun TestServerClose(t: ^testing.Test) {
 	let srv = StartTestServer(EngineIoOptions.Default())
-	var server = srv.0
+	let server = srv.0
 	let port = srv.1
 	let hs = DoPollingHandshake(t, server, port)
 	_ = hs
@@ -857,7 +877,7 @@ fun TestServerClose(t: ^testing.Test) {
 @Test
 fun TestClientSendsOpenCloses(t: ^testing.Test) {
 	let srv = StartTestServer(EngineIoOptions.Default())
-	var server = srv.0
+	let server = srv.0
 	let port = srv.1
 	var c = WsConnectLoopback(t, port, "EIO=4&transport=websocket")
 	c.SetReadTimeoutMs(3000)
@@ -890,7 +910,7 @@ fun TestClientSendsOpenCloses(t: ^testing.Test) {
 fun TestEventQueueOverflow(t: ^testing.Test) {
 	let opts = EngineIoOptions{ eventQueueCap: 16 }
 	let srv = StartTestServer(opts)
-	var server = srv.0
+	let server = srv.0
 	let port = srv.1
 	let hs = DoPollingHandshake(t, server, port)
 	let sid = hs.1
@@ -912,7 +932,7 @@ fun TestEventQueueOverflow(t: ^testing.Test) {
 fun TestSlowConsumerBackpressure(t: ^testing.Test) {
 	let opts = EngineIoOptions{ eventQueueCap: 16 }
 	let srv = StartTestServer(opts)
-	var server = srv.0
+	let server = srv.0
 	let port = srv.1
 	let slow = DoPollingHandshake(t, server, port)
 	let healthy = DoPollingHandshake(t, server, port)
@@ -1048,7 +1068,7 @@ fun StressUpgradeClient(port: I64, clientId: I64) -> String {
 fun TestStressPollingToWsUpgradeConcurrent(t: ^testing.Test) {
 	let opts = EngineIoOptions{ eventQueueCap: 4096; pollingHoldMs: 2000 }
 	let srv = StartTestServer(opts)
-	var server = srv.0
+	let server = srv.0
 	let port = srv.1
 	let clientCount = 8
 	let tasks: List[Task[String]] = []
@@ -1088,7 +1108,7 @@ fun TestStressPollingToWsUpgradeConcurrent(t: ^testing.Test) {
 fun TestPotentialWsProtocolErrorsAndLargeMessage(t: ^testing.Test) {
 	let opts = EngineIoOptions{ maxPayloadBytes: 1024 }
 	let srv = StartTestServer(opts)
-	var server = srv.0
+	let server = srv.0
 	let port = srv.1
 	// Direct WS protocol error: send unknown text packet.
 	var c = WsConnectLoopback(t, port, "EIO=4&transport=websocket")

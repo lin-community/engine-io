@@ -46,8 +46,12 @@ def EngineIoSession {
 			.Closed => true
 			_ => false
 		}
-		if isClosed { return false }
-		if self.awaitingPongSince != 0 { return false }
+		if isClosed {
+			return false
+		}
+		if self.awaitingPongSince != 0 {
+			return false
+		}
 		nowMs - self.lastPingMs >= opts.pingIntervalMs
 	}
 
@@ -57,8 +61,12 @@ def EngineIoSession {
 			.Closed => true
 			_ => false
 		}
-		if isClosed { return false }
-		if self.awaitingPongSince == 0 { return false }
+		if isClosed {
+			return false
+		}
+		if self.awaitingPongSince == 0 {
+			return false
+		}
 		nowMs - self.awaitingPongSince >= opts.pingTimeoutMs
 	}
 
@@ -78,7 +86,7 @@ def EngineIoSession {
 
 /// Generates a 20-character URL-safe Engine.IO session id (15 random bytes base64url, unpadded).
 pub fun GenerateSid() -> String ! EngineIoError {
-	let raw = match rand.RandomBytes(15) {
+	let raw = match rand.Bytes(15) {
 		.Ok(b) => b
 		.Err(e) => return .Err(EngineIoError.New(.Io, e.ToString()))
 	}
@@ -88,9 +96,9 @@ pub fun GenerateSid() -> String ! EngineIoError {
 /// Builds the Engine.IO v4 open packet JSON payload (without the leading `'0'` type byte).
 pub fun BuildOpenPayload(opts: EngineIoOptions, sid: String, upgrades: List[String]) -> String {
 	let sb = StringBuilder.WithCapacity(128)
-	sb.Append("{\"sid\":\"")
+	sb.Append(#"{"sid":""#)
 	sb.Append(sid)
-	sb.Append("\",\"upgrades\":[")
+	sb.Append(#"","upgrades":["#)
 	var i: I64 = 0
 	for i < upgrades.Len() {
 		if i > 0 {
@@ -101,11 +109,11 @@ pub fun BuildOpenPayload(opts: EngineIoOptions, sid: String, upgrades: List[Stri
 		sb.Append("\"")
 		i += 1
 	}
-	sb.Append("],\"pingInterval\":")
+	sb.Append(#"],"pingInterval":"#)
 	sb.AppendI64(opts.pingIntervalMs)
-	sb.Append(",\"pingTimeout\":")
+	sb.Append(#","pingTimeout":"#)
 	sb.AppendI64(opts.pingTimeoutMs)
-	sb.Append(",\"maxPayload\":")
+	sb.Append(#","maxPayload":"#)
 	sb.AppendI64(opts.maxPayloadBytes)
 	sb.Append("}")
 	sb.Build()

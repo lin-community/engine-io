@@ -90,7 +90,9 @@ pub fun Main() -> I64 {
 				break
 			}
 		}
-		if everConnected && active == 0 { break }
+		if everConnected && active == 0 {
+			break
+		}
 	}
 	server.Close()
 	0
