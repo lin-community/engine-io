@@ -10,6 +10,7 @@
 import core.atomic
 import std.http
 import std.io
+import std.net
 import std.time
 import std.tls
 import ws
@@ -214,7 +215,7 @@ pub fun RunWsTask(var conn: ws.Conn, session: I64, hubTx: Sender[HubMsg], outRx:
 	}
 }
 
-fun WriteAllTls(var stream: tls.Stream, data: Slice[U8]) -> Unit ! io.IoError {
+fun WriteAllTls(var stream: tls.Stream[net.TcpStream], data: Slice[U8]) -> Unit ! io.IoError {
 	let total = data.Len()
 	var off: I64 = 0
 	for off < total {
@@ -230,7 +231,7 @@ fun WriteAllTls(var stream: tls.Stream, data: Slice[U8]) -> Unit ! io.IoError {
 	.Ok(.())
 }
 
-fun SendTlsServerFrame(var stream: tls.Stream, opcode: ws.Opcode, payload: Slice[U8]) -> Unit ! String {
+fun SendTlsServerFrame(var stream: tls.Stream[net.TcpStream], opcode: ws.Opcode, payload: Slice[U8]) -> Unit ! String {
 	let dst: List[U8] = []
 	match ws.EncodeServerFrameInto(dst, opcode, payload) {
 		.Ok(_) => {}
@@ -259,7 +260,12 @@ fun CompactTlsReadBuf(readBuf: List[U8], readPos: I64) -> struct(List[U8], I64) 
 	.(readBuf, readPos)
 }
 
-fun DrainTlsWsOut(var stream: tls.Stream, session: I64, hubTx: Sender[HubMsg], outRx: Receiver[WsOut]) -> Bool {
+fun DrainTlsWsOut(
+	var stream: tls.Stream[net.TcpStream],
+	session: I64,
+	hubTx: Sender[HubMsg],
+	outRx: Receiver[WsOut],
+) -> Bool {
 	for true {
 		match outRx.TryRecv() {
 			.Ok(out) => {
@@ -314,7 +320,7 @@ fun DrainTlsWsOut(var stream: tls.Stream, session: I64, hubTx: Sender[HubMsg], o
 /// Runs a TLS-backed WebSocket session in a single-owner protected loop (`TlsStream` is never
 /// shared concurrently across coroutines).
 pub fun RunWsTlsTask(
-	var stream: tls.Stream,
+	var stream: tls.Stream[net.TcpStream],
 	req: http.Request,
 	leftover: List[U8],
 	maxFrameBytes: I64,

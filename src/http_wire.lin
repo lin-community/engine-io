@@ -13,7 +13,7 @@ import std.tls
 /// Unified byte transport supporting plain TCP and native `std.tls.Stream`.
 pub enum WireConn {
 	Plain(net.TcpStream)
-	Tls(tls.Stream)
+	Tls(tls.Stream[net.TcpStream])
 }
 
 def WireConn {
