@@ -1,8 +1,10 @@
 # engine-io
 
+English | [简体中文](README.zh-CN.md)
+
 Pure-Lin Engine.IO protocol v4 server transport for Lin: HTTP long-polling, WebSocket, handshake, server-side ping/pong heartbeat, binary messages, and polling-to-WebSocket upgrade. It is the transport layer used by `socket-io` and can also be used directly by other realtime protocols.
 
-- Package: `lin-community/engine-io` `0.1.3`
+- Package: `lin-community/engine-io` `0.1.5`
 - Dependency: `lin-community/ws >=0.4.3`, standard library (`std.net`, `std.tls`, `std.http`, `std.encoding`, `std.time`, `std.rand`)
 - Pure Lin: no FFI, no `unsafe`, no third-party native libraries
 - Protocol: Engine.IO protocol **v4** (`engine.io-client@6.x`, verified against `engine.io-client@6.6.3`)
@@ -11,11 +13,11 @@ Pure-Lin Engine.IO protocol v4 server transport for Lin: HTTP long-polling, WebS
 
 ```toml
 [dependencies]
-"lin-community/engine-io" = ">=0.1.3"
+"lin-community/engine-io" = ">=0.1.5"
 ```
 
 ```bash
-lin add lin-community/engine-io --version ">=0.1.3"
+lin add lin-community/engine-io --version ">=0.1.5"
 ```
 
 ## Quick Start
