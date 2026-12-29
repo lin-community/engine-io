@@ -1,0 +1,505 @@
+//! Opt-in `smart-http ^0.1.0` adapter bridging Engine.IO v4 HTTP long-polling and
+//! WebSocket upgrades (`Hijack` / RFC 6455 handshake + sticky tail preservation) onto
+//! `smart_http.SmartHttpServer` with unlimited keep-alive (`maxKeepAliveRequests = 0`),
+//! strict RFC 9112 request-smuggling defense, and pooled `RequestCtx` zeroization.
+
+@file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import core.atomic
+import smart_http
+import std.http
+import std.io
+import ws
+
+const SMART_EIO_WS_TOKEN_KEY: String = "eio_smart_ws_token"
+
+struct PendingSmartWs {
+	req: http.Request
+	session: I64
+	outRx: Receiver[WsOut]
+}
+
+fun BuildEngineIoSmartHttpConfig(opts: EngineIoOptions) -> smart_http.HttpServerConfig {
+	var cfg = smart_http.HttpServerConfig.Default()
+	if opts.maxHttpHeaderBytes > 0 {
+		cfg.limits.maxHeaderBytes = opts.maxHttpHeaderBytes
+		if cfg.maxReadBufferBytes < opts.maxHttpHeaderBytes {
+			cfg.maxReadBufferBytes = opts.maxHttpHeaderBytes
+		}
+	}
+	if opts.maxHttpBodyBytes > 0 {
+		cfg.limits.maxBodyBytes = opts.maxHttpBodyBytes
+		cfg.limits.maxBufferedBodyBytes = opts.maxHttpBodyBytes
+	}
+	if opts.httpReadTimeoutMs > 0 {
+		cfg.readIdleMs = opts.httpReadTimeoutMs
+	}
+	cfg
+}
+
+fun SmartCtxToEngineRequest(ctx: smart_http.RequestCtx) -> http.Request {
+	let target = if ctx.RawTarget().Len() > 0 {
+		ctx.RawTarget()
+	} else if ctx.RawQuery().Len() > 0 {
+		ctx.Path() + "?" + ctx.RawQuery()
+	} else if ctx.Path().Len() > 0 {
+		ctx.Path()
+	} else {
+		"/"
+	}
+	let headers: Map[String, String] = [:]
+	let hdrs = ctx.Headers()
+	var i: I64 = 0
+	for i < hdrs.Len() {
+		let h = hdrs[i]
+		headers.Set(h.name, h.value)
+		i += 1
+	}
+	http.Request{
+		method: ctx.Method().AsStr()
+		path: target
+		headers: headers
+		body: ctx.BodyString()
+	}
+}
+
+fun ApplyEngineCorsToSmartCtx(opts: EngineIoOptions, var ctx: smart_http.RequestCtx) {
+	let cors = CorsHeaders(opts)
+	var i: I64 = 0
+	for i < cors.Len() {
+		let h = cors[i]
+		ctx.SetHeader(h.0, h.1)
+		i += 1
+	}
+}
+
+/// Opt-in `smart-http ^0.1.0` host for Engine.IO v4 HTTP long-polling and WebSocket sessions.
+///
+/// Preserves the exact Engine.IO v4 single-owner hub actor, event/command channels, heartbeat,
+/// pre-encoded broadcast, and polling-to-WebSocket upgrade (`2probe` / `3probe` / `5`), while
+/// terminating HTTP/1.1 on `smart-http` (`maxKeepAliveRequests = 0`, RFC 9112 smuggling defense,
+/// pooled `RequestCtx` zeroization, and raw `Hijack()` handoff preserving sticky WebSocket frames).
+pub struct SmartEngineIoAdapter {
+	opts: EngineIoOptions
+	httpCfg: smart_http.HttpServerConfig
+	cmdTx: Sender[EngineIoCommand]
+	cmdRx: Receiver[EngineIoCommand]
+	evTx: Sender[EngineIoEvent]
+	evRx: Receiver[EngineIoEvent]
+	hubTx: Sender[HubMsg]
+	hubRx: Receiver[HubMsg]
+	pendingSeq: atomic.I64
+	pendingWs: Mutex[Map[String, PendingSmartWs]]
+	server: ?smart_http.SmartHttpServer
+	started: Bool
+	closed: ^Bool
+}
+
+def SmartEngineIoAdapter {
+	/// Validates `opts` and constructs a new `SmartEngineIoAdapter` with default `smart-http` config.
+	pub fun New(opts: EngineIoOptions) -> SmartEngineIoAdapter ! EngineIoError {
+		try opts.Validate()
+		let cmdCh = Channel[EngineIoCommand].New(opts.commandQueueCap)
+		let cmdPair = cmdCh.Split()
+		let evCh = Channel[EngineIoEvent].New(opts.eventQueueCap)
+		let evPair = evCh.Split()
+		let hubCh = Channel[HubMsg].New(1024)
+		let hubPair = hubCh.Split()
+		let emptyPending: Map[String, PendingSmartWs] = [:]
+		.Ok(SmartEngineIoAdapter{
+			opts: opts
+			httpCfg: BuildEngineIoSmartHttpConfig(opts)
+			cmdTx: cmdPair.0
+			cmdRx: cmdPair.1
+			evTx: evPair.0
+			evRx: evPair.1
+			hubTx: hubPair.0
+			hubRx: hubPair.1
+			pendingSeq: atomic.I64.New(1)
+			pendingWs: Mutex[Map[String, PendingSmartWs]].New(emptyPending)
+			server: .None
+			started: false
+			closed: box false
+		})
+	}
+
+	/// Returns a copy configured with a custom `smart_http.HttpServerConfig`.
+	pub fun WithServerConfig(self, cfg: smart_http.HttpServerConfig) -> SmartEngineIoAdapter {
+		var next = self
+		next.httpCfg = cfg
+		next
+	}
+
+	/// Returns the active `smart_http.HttpServerConfig`.
+	pub fun Config(self) -> smart_http.HttpServerConfig {
+		self.httpCfg
+	}
+
+	/// Returns the Engine.IO server options.
+	pub fun Options(self) -> EngineIoOptions {
+		self.opts
+	}
+
+	/// Returns the application event receiver.
+	pub fun Events(self) -> Receiver[EngineIoEvent] {
+		self.evRx
+	}
+
+	/// Returns the command sender.
+	pub fun Commands(self) -> Sender[EngineIoCommand] {
+		self.cmdTx
+	}
+
+	/// Returns the bound TCP port (`0u16` before `ListenAndStart`).
+	pub fun BoundPort(self) -> U16 {
+		match self.server {
+			.Some(srv) => srv.BoundPort()
+			.None => 0u16
+		}
+	}
+
+	/// Returns the bound TCP port as `I64` (`0` before `ListenAndStart`).
+	pub fun Port(self) -> I64 {
+		self.BoundPort() as I64
+	}
+
+	/// Returns a snapshot of `smart-http`'s `RequestCtxPool` reuse and zeroization counters.
+	pub fun PoolStats(self) -> smart_http.PoolStatsSnapshot {
+		match self.server {
+			.Some(srv) => srv.PoolStats()
+			.None => smart_http.PoolStatsSnapshot{
+				acquired: 0
+				released: 0
+				reused: 0
+				totalZeroizedBytes: 0
+				pooledLen: 0
+			}
+		}
+	}
+
+	/// Requests a stats snapshot from the Engine.IO hub.
+	pub fun Stats(self) -> EngineIoStats {
+		if *self.closed {
+			return HubZeroStats()
+		}
+		let ch = Channel[EngineIoStats].New(1)
+		let pair = ch.Split()
+		let reply = pair.0
+		let rx = pair.1
+		match self.cmdTx.TrySend(EngineIoCommand.GetStats{ reply: reply }) {
+			.Ok => match rx.RecvTimeoutMs(1000) {
+				.Ok(s) => s
+				.Empty => HubZeroStats()
+				.Closed => HubZeroStats()
+			}
+			.Full => HubZeroStats()
+			.Closed => HubZeroStats()
+		}
+	}
+
+	/// Returns the `smart_http.HttpHandlerFn` closure driving Engine.IO HTTP polling and WS validation.
+	pub fun AsHandler(self) -> smart_http.HttpHandlerFn {
+		let adapter = self
+		(var ctx: smart_http.RequestCtx) => adapter.ServeHttp(var ctx)
+	}
+
+	/// Returns the `smart_http.HijackCallback` that hands hijacked connections into Engine.IO WebSocket tasks.
+	pub fun HijackHandler(self) -> smart_http.HijackCallback {
+		let pendingMap = self.pendingWs
+		let hubTx = self.hubTx
+		let opts = self.opts
+		(_session, var ctx, hconn) => {
+			let token = match ctx.UserValue(SMART_EIO_WS_TOKEN_KEY) {
+				.Some(t) => t
+				.None => ""
+			}
+			let pendingOpt = pendingMap.With { m =>
+				let found = (*m).Get(token)
+				if token.Len() > 0 {
+					_ = (*m).Delete(token)
+				}
+				found
+			}
+			let pending = match pendingOpt {
+				.Some(p) => p
+				.None => {
+					match hconn {
+						.Plain(stream, _) => {
+							var s = stream
+							s.Close()
+						}
+						.Tls(ts, _) => {
+							var s = ts
+							s.Close()
+						}
+						.Custom(ct, _) => {
+							let closeFn = ct.close
+							closeFn()
+						}
+					}
+					return
+				}
+			}
+			match hconn {
+				.Plain(stream, tail) => {
+					_ = spawn {
+						match ws.AcceptUpgrade(stream, pending.req, tail) {
+							.Ok(wsC) => {
+								var wsConn = wsC
+								RunWsTask(var wsConn, pending.session, hubTx, pending.outRx)
+							}
+							.Err(_) => {
+								var s = stream
+								s.Close()
+								_ = hubTx.TrySend(HubMsg.WsInbound{ session: pending.session; msg: WsInbound.Closed("handshake failed") })
+							}
+						}
+					}
+				}
+				.Tls(ts, tail) => {
+					_ = spawn {
+						var tlsStream = ts
+						RunWsTlsTask(
+							var tlsStream,
+							pending.req,
+							tail,
+							WsMaxFrameBytes(opts),
+							pending.session,
+							hubTx,
+							pending.outRx,
+						)
+					}
+				}
+				.Custom(ct, tail) => {
+					_ = spawn {
+						let readFn = ct.readInto
+						let writeFn = ct.writeAll
+						let timeoutFn = ct.setReadTimeoutMs
+						let closeFn = ct.close
+						let wsCustom = ws.WsCustomTransport{
+							readInto: (buf, max) => match readFn(buf, max) {
+								.Ok(n) => .Ok(n)
+								.Err(e) => {
+									let kind = if e.kind == .Timeout {
+										io.IoErrorKind.TimedOut
+									} else {
+										io.IoErrorKind.Other
+									}
+									.Err(io.IoError.New(kind, e.ToString()))
+								}
+							}
+							writeAll: (data) => match writeFn(data) {
+								.Ok(_) => .Ok(.())
+								.Err(e) => {
+									let kind = if e.kind == .Timeout {
+										io.IoErrorKind.TimedOut
+									} else {
+										io.IoErrorKind.Other
+									}
+									.Err(io.IoError.New(kind, e.ToString()))
+								}
+							}
+							setReadTimeoutMs: (ms) => timeoutFn(ms)
+							close: () => closeFn()
+						}
+						match ws.AcceptUpgradeCustom(wsCustom, pending.req, tail, ws.AcceptOptions{}) {
+							.Ok(wsC) => {
+								var wsConn = wsC
+								RunWsTask(var wsConn, pending.session, hubTx, pending.outRx)
+							}
+							.Err(_) => {
+								closeFn()
+								_ = hubTx.TrySend(HubMsg.WsInbound{ session: pending.session; msg: WsInbound.Closed("handshake failed") })
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	/// Builds an unstarted `smart_http.SmartHttpServer` wired with this Engine.IO handler and hijack hook.
+	pub fun BuildServer(self) -> smart_http.SmartHttpServer {
+		smart_http.SmartHttpServer
+			.New(self.httpCfg, self.AsHandler())
+			.WithHijackHandler(self.HijackHandler())
+	}
+
+	/// Starts the Engine.IO hub actor and binds/starts `SmartHttpServer` on `host:port`.
+	pub fun ListenAndStart(var self, host: String, port: U16) -> Unit ! EngineIoError {
+		if *self.closed {
+			return .Err(EngineIoError.New(.Closed, "adapter is closed"))
+		}
+		if self.started {
+			return .Err(EngineIoError.New(.InvalidConfig, "adapter already started"))
+		}
+		var srv = self.BuildServer()
+		match srv.Listen(host, port) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(EngineIoError.New(.Bind, e.ToString()))
+		}
+		let opts = self.opts
+		let cmdRx = self.cmdRx
+		let evTx = self.evTx
+		let hubRx = self.hubRx
+		_ = spawn { HubLoopWithListener(opts, cmdRx, evTx, hubRx, .None) }
+		match srv.Start() {
+			.Ok(_) => {}
+			.Err(e) => {
+				_ = self.cmdTx.TrySend(EngineIoCommand.Shutdown)
+				srv.Shutdown()
+				return .Err(EngineIoError.New(.Bind, e.ToString()))
+			}
+		}
+		self.server = .Some(srv)
+		self.started = true
+		.Ok(.())
+	}
+
+	/// Idempotently closes the Engine.IO hub (releasing pending polls & WS sessions) and shuts down `SmartHttpServer`.
+	pub fun Close(var self) {
+		if *self.closed {
+			return
+		}
+		*self.closed = true
+		_ = self.cmdTx.TrySend(EngineIoCommand.Shutdown)
+		match self.server {
+			.Some(srv) => {
+				var s = srv
+				s.Shutdown()
+			}
+			.None => {}
+		}
+	}
+}
+
+def SmartEngineIoAdapter: smart_http.HttpHandler {
+	/// Dispatches one Engine.IO HTTP long-polling request or WebSocket upgrade request.
+	pub fun ServeHttp(self, var ctx: smart_http.RequestCtx) {
+		let opts = self.opts
+		if ctx.Path() != opts.path {
+			ApplyEngineCorsToSmartCtx(opts, var ctx)
+			ctx.SetStatus(404)
+			ctx.SetContentType("text/plain; charset=UTF-8")
+			ctx.WriteString("Not Found")
+			return
+		}
+		let stdReq = SmartCtxToEngineRequest(ctx)
+		if stdReq.method == "OPTIONS" {
+			ctx.SetStatus(204)
+			ctx.SetContentType("text/plain; charset=UTF-8")
+			ctx.SetHeader("Access-Control-Allow-Methods", "GET,POST")
+			ctx.SetHeader("Access-Control-Allow-Headers", "content-type")
+			ctx.SetHeader("Access-Control-Max-Age", "0")
+			ApplyEngineCorsToSmartCtx(opts, var ctx)
+			return
+		}
+		let params = ParseQuery(ctx.RawQuery())
+		if QueryGet(params, "transport") == "websocket" && ReqHasUpgradeWebsocket(stdReq) {
+			match smart_http.ValidateWebSocketUpgrade(ctx) {
+				.Ok(_) => {}
+				.Err(e) => {
+					ApplyEngineCorsToSmartCtx(opts, var ctx)
+					ctx.SetStatus(e.statusCode)
+					ctx.SetContentType("text/plain; charset=UTF-8")
+					ctx.WriteString(e.message)
+					return
+				}
+			}
+			let outCh = Channel[WsOut].New(256)
+			let outPair = outCh.Split()
+			let outTx = outPair.0
+			let outRx = outPair.1
+			let decCh = Channel[WsDecision].New(1)
+			let decPair = decCh.Split()
+			let decTx = decPair.0
+			let decRx = decPair.1
+			let inCh = Channel[WsInbound].New(1)
+			let inPair = inCh.Split()
+			let inTx = inPair.0
+			let emptyLeftover: List[U8] = []
+			_ = self.hubTx <- HubMsg.WsUpgrade{
+				req: stdReq
+				query: params
+				leftover: emptyLeftover
+				out: outTx
+				inbound: inTx
+				decision: decTx
+			}
+			match decRx.RecvTimeoutMs(5000) {
+				.Ok(decision) => match decision {
+					.Reject{ status; statusText: _; contentType; body } => {
+						ApplyEngineCorsToSmartCtx(opts, var ctx)
+						ctx.SetStatus(status)
+						if contentType.Len() > 0 {
+							ctx.SetContentType(contentType)
+						}
+						if body.Len() > 0 {
+							ctx.WriteString(body)
+						}
+					}
+					.Accept{ session; out: _ } => {
+						let tok = self.pendingSeq.FetchAdd(1).ToString()
+						let pending = PendingSmartWs{ req: stdReq; session: session; outRx: outRx }
+						self.pendingWs.With { m => (*m).Set(tok, pending) }
+						ctx.SetUserValue(SMART_EIO_WS_TOKEN_KEY, tok)
+						ctx.RequestHijack()
+					}
+				}
+				.Empty => {
+					ApplyEngineCorsToSmartCtx(opts, var ctx)
+					ctx.SetStatus(503)
+					ctx.SetContentType("text/plain; charset=UTF-8")
+					ctx.WriteString("timeout")
+				}
+				.Closed => {
+					ApplyEngineCorsToSmartCtx(opts, var ctx)
+					ctx.SetStatus(503)
+					ctx.SetContentType("text/plain; charset=UTF-8")
+					ctx.WriteString("timeout")
+				}
+			}
+			return
+		}
+
+		let replyCh = Channel[HttpReply].New(1)
+		let replyPair = replyCh.Split()
+		let replyTx = replyPair.0
+		let replyRx = replyPair.1
+		let emptyLeftover: List[U8] = []
+		_ = self.hubTx <- HubMsg.HttpReq{
+			head: HttpHead{ req: stdReq; leftover: emptyLeftover }
+			reply: replyTx
+		}
+		let waitMs = opts.pollingHoldMs + opts.httpReadTimeoutMs + 1000
+		match replyRx.RecvTimeoutMs(waitMs) {
+			.Ok(reply) => {
+				ctx.SetStatus(reply.status)
+				if reply.contentType.Len() > 0 {
+					ctx.SetContentType(reply.contentType)
+				}
+				var i: I64 = 0
+				for i < reply.extraHeaders.Len() {
+					let h = reply.extraHeaders[i]
+					ctx.SetHeader(h.0, h.1)
+					i += 1
+				}
+				if reply.body.Len() > 0 {
+					ctx.WriteString(reply.body)
+				}
+			}
+			.Empty => {
+				ApplyEngineCorsToSmartCtx(opts, var ctx)
+				ctx.SetStatus(503)
+				ctx.SetContentType("text/plain; charset=UTF-8")
+				ctx.WriteString("timeout")
+			}
+			.Closed => {
+				ApplyEngineCorsToSmartCtx(opts, var ctx)
+				ctx.SetStatus(503)
+				ctx.SetContentType("text/plain; charset=UTF-8")
+				ctx.WriteString("timeout")
+			}
+		}
+	}
+}

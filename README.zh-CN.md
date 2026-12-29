@@ -5,7 +5,7 @@
 纯 Lin 实现的 Engine.IO 协议 v4 服务端传输层：HTTP 长轮询、WebSocket、握手、服务端心跳（ping/pong）、二进制消息以及 polling 到 WebSocket 升级。它是 `socket-io` 的传输底层，也可被其它实时协议直接复用。
 
 - 包名：`lin-community/engine-io` `0.1.5`
-- 依赖：`lin-community/ws >=0.4.3` 与标准库（`std.net`、`std.tls`、`std.http`、`std.encoding`、`std.time`、`std.rand`）
+- 依赖：`lin-community/ws >=0.5.0`、`lin-community/smart-http ^0.1.0`（可选 `SmartEngineIoAdapter`）与标准库（`std.net`、`std.tls`、`std.http`、`std.encoding`、`std.time`、`std.rand`）
 - 纯 Lin：零 FFI、零 `unsafe`、零第三方原生库
 - 协议：Engine.IO protocol **v4**（`engine.io-client@6.x`，已用 `engine.io-client@6.6.3` 互通验证）
 
@@ -98,6 +98,7 @@ pub fun Main() -> I64 {
 | `EngineIoServer.Events()` / `Commands()` | 应用层事件接收器 / 命令发送器 |
 | `EngineIoServer.Stats()` | 获取 `EngineIoStats` 快照（关闭或超时返回全 0） |
 | `EngineIoServer.Close()` | 幂等关闭：关闭 listener 与会话 |
+| `SmartEngineIoAdapter`（`New`、`ListenAndStart`、`ServeHttp`、`HijackHandler`、`Close`） | 可选 `smart-http ^0.1.0` 宿主适配器，通过 `Hijack` 桥接 Engine.IO 长轮询与 WebSocket 升级（默认 `maxKeepAliveRequests = 0`、RFC 9112 走私防御与池化 `RequestCtx` 零化） |
 | `EngineIoOptions.Default()` / `Validate()` | 默认值与严格范围校验 |
 | `EngineIoPacket` 与编解码 | `EncodePacketText`、`DecodePacketText`、`EncodePollingPayload`、`DecodePollingPayload` |
 | `EngineIoSession` | 纯会话状态、`GenerateSid`、`BuildOpenPayload`、心跳判定 |

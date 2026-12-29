@@ -1,0 +1,194 @@
+//! Live loopback E2E tests for `SmartEngineIoAdapter` over `smart-http`:
+//! HTTP long-polling (with keep-alive), direct WebSocket upgrade via `Hijack`,
+//! polling-to-WebSocket upgrade (`2probe` -> `3probe` -> `5`), and RFC 9112 smuggling rejection.
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import std.json
+import std.net
+import std.testing
+import std.time
+import ws
+
+fun EioWriteAllTcp(var tcp: net.TcpStream, data: Slice[U8]) -> Unit ! String {
+	var off: I64 = 0
+	for off < data.Len() {
+		match tcp.Write(data[off..data.Len()]) {
+			.Ok(n) => {
+				if n <= 0 {
+					return .Err("zero tcp write")
+				}
+				off += n
+			}
+			.Err(e) => return .Err(e.message)
+		}
+	}
+	.Ok(.())
+}
+
+fun EioReadHttpBody(var tcp: net.TcpStream, needle: String) -> String ! String {
+	tcp.SetReadTimeout(time.Duration.FromMillis(3000))
+	let buf = List[U8].WithCapacity(1024)
+	for buf.Len() < 8192 {
+		match tcp.Read(buf, 4096) {
+			.Ok(n) => {
+				if n == 0 {
+					break
+				}
+				let s = String.FromBytes(buf.AsSlice())
+				if s.Contains(needle) {
+					return .Ok(s)
+				}
+			}
+			.Err(e) => return .Err(e.message)
+		}
+	}
+	.Ok(String.FromBytes(buf.AsSlice()))
+}
+
+fun EioExtractSidFromOpenResp(rawHttp: String) -> ?String {
+	let idx = match rawHttp.IndexOf("\r\n\r\n") {
+		.Some(v) => v + 4
+		.None => return .None
+	}
+	let body = rawHttp.Slice(idx, rawHttp.Len())
+	if body.Len() < 2 || body.ByteAt(0) != b'0' {
+		return .None
+	}
+	match json.Parse(body.Slice(1, body.Len())) {
+		.Ok(.Obj(m)) => match m.Get("sid") {
+			.Some(.Str(s)) => .Some(s)
+			_ => .None
+		}
+		_ => .None
+	}
+}
+
+@Test
+fun TestSmartEngineIoAdapterPollingWebSocketUpgradeAndSmuggling(t: ^testing.Test) {
+	let opts = EngineIoOptions{
+		pingIntervalMs: 5000
+		pingTimeoutMs: 5000
+		pollingHoldMs: 500
+		upgradeTimeoutMs: 5000
+		corsAllowOrigin: "*"
+	}
+	var adapter = t.AssertOk(SmartEngineIoAdapter.New(opts))
+	t.Equal(adapter.Config().maxKeepAliveRequests, 0)
+	_ = t.AssertOk(adapter.ListenAndStart("127.0.0.1", 0u16))
+	let port = adapter.Port()
+	t.Assert(port > 0)
+
+	let evRx = adapter.Events()
+	let cmdTx = adapter.Commands()
+
+	// 1. Live HTTP long-polling handshake + POST + GET over a SINGLE keep-alive TCP connection!
+	let addr = t.AssertSome(net.SocketAddr.Parse("127.0.0.1:" + port.ToString()))
+	var pollCli = t.AssertOk(net.TcpStream.Connect(addr))
+	let openReq = "GET /socket.io/?EIO=4&transport=polling HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer eio-secret\r\n\r\n"
+	_ = t.AssertOk(EioWriteAllTcp(var pollCli, openReq.Bytes()))
+	let openResp = t.AssertOk(EioReadHttpBody(var pollCli, #""upgrades":["websocket"]"#))
+	t.Assert(openResp.Contains("HTTP/1.1 200 OK"))
+	t.Assert(openResp.Contains("Connection: keep-alive"))
+	t.Assert(openResp.Contains("Access-Control-Allow-Origin: *"))
+	let sid = t.AssertSome(EioExtractSidFromOpenResp(openResp))
+
+	var pollSessionId: I64 = 0
+	match evRx.RecvTimeoutMs(2000) {
+		.Ok(.Connected{ session; sid: evSid; transport }) => {
+			pollSessionId = session
+			t.Equal(evSid, sid)
+			match transport {
+				.Polling => {}
+				_ => t.Fail("expected Polling transport")
+			}
+		}
+		_ => t.Fail("expected Connected event for polling session")
+	}
+
+	// Send client message over the SAME keep-alive TCP socket!
+	let postBody = "4hello-smart-polling"
+	let postReq = "POST /socket.io/?EIO=4&transport=polling&sid=" + sid +
+		" HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: " + postBody.Len().ToString() +
+		"\r\n\r\n" + postBody
+	_ = t.AssertOk(EioWriteAllTcp(var pollCli, postReq.Bytes()))
+	let postResp = t.AssertOk(EioReadHttpBody(var pollCli, "\r\n\r\nok"))
+	t.Assert(postResp.Contains("HTTP/1.1 200 OK"))
+
+	match evRx.RecvTimeoutMs(2000) {
+		.Ok(.MessageText{ session; text }) => {
+			t.Equal(session, pollSessionId)
+			t.Equal(text, "hello-smart-polling")
+		}
+		_ => t.Fail("expected MessageText event from polling POST")
+	}
+
+	// 2. Live Engine.IO polling -> WebSocket upgrade (`2probe` -> `3probe` -> `5`) via smart-http Hijack!
+	let upgUrl = "ws://127.0.0.1:" + port.ToString() + "/socket.io/?EIO=4&transport=websocket&sid=" + sid
+	var upgWs = t.AssertOk(ws.Connect(upgUrl))
+	upgWs.SetReadTimeoutMs(2000)
+	_ = t.AssertOk(upgWs.SendText("2probe"))
+	match t.AssertOk(upgWs.ReadEvent()) {
+		.Text(s) => t.Equal(s, "3probe")
+		_ => t.Fail("expected 3probe on upgraded WebSocket")
+	}
+	_ = t.AssertOk(upgWs.SendText("5"))
+	// Send message over upgraded WebSocket and echo back from server!
+	_ = t.AssertOk(upgWs.SendText("4upgraded-via-smart-http"))
+	match evRx.RecvTimeoutMs(2000) {
+		.Ok(.MessageText{ session; text }) => {
+			t.Equal(session, pollSessionId)
+			t.Equal(text, "upgraded-via-smart-http")
+		}
+		_ => t.Fail("expected MessageText over upgraded WebSocket")
+	}
+	_ = cmdTx <- EngineIoCommand.SendText{ session: pollSessionId; text: "server-ack-ws" }
+	match t.AssertOk(upgWs.ReadEvent()) {
+		.Text(s) => t.Equal(s, "4server-ack-ws")
+		_ => t.Fail("expected server echo over upgraded WebSocket")
+	}
+	_ = upgWs.Close(1000, "done")
+	pollCli.Close()
+
+	// 3. Direct WebSocket session (without prior polling) via smart-http Hijack!
+	let directUrl = "ws://127.0.0.1:" + port.ToString() + "/socket.io/?EIO=4&transport=websocket"
+	var directWs = t.AssertOk(ws.Connect(directUrl))
+	directWs.SetReadTimeoutMs(2000)
+	match t.AssertOk(directWs.ReadEvent()) {
+		.Text(openPkt) => t.Assert(openPkt.StartsWith(#"0{"sid":"#))
+		_ => t.Fail("expected open packet on direct WebSocket")
+	}
+	_ = directWs.SendText("4direct-ws-msg")
+	var gotDirectMsg = false
+	var tries: I64 = 0
+	for tries < 5 && !gotDirectMsg {
+		match evRx.RecvTimeoutMs(2000) {
+			.Ok(.MessageText{ session: _; text }) => {
+				if text == "direct-ws-msg" {
+					gotDirectMsg = true
+				}
+			}
+			.Ok(_) => {}
+			_ => break
+		}
+		tries += 1
+	}
+	t.Assert(gotDirectMsg, "did not receive direct WebSocket message")
+	_ = directWs.Close(1000, "done")
+
+	// 4. RFC 9112 smuggling defense at smart-http layer (CL + TE -> 400 Bad Request + Connection: close).
+	var badCli = t.AssertOk(net.TcpStream.Connect(addr))
+	let smuggle = "POST /socket.io/?EIO=4&transport=polling HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+	_ = t.AssertOk(EioWriteAllTcp(var badCli, smuggle.Bytes()))
+	let badResp = t.AssertOk(EioReadHttpBody(var badCli, "400 Bad Request"))
+	t.Assert(badResp.Contains("Connection: close"))
+	badCli.Close()
+
+	let stats = adapter.Stats()
+	t.Assert(stats.totalConnections >= 2)
+	t.Assert(stats.wsUpgrades >= 1)
+
+	let poolStats = adapter.PoolStats()
+	t.Assert(poolStats.totalZeroizedBytes > 0)
+	adapter.Close()
+}

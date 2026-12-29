@@ -322,7 +322,7 @@ fun HandleCommand(
 	opts: EngineIoOptions,
 	evTx: Sender[EngineIoEvent],
 	cmd: EngineIoCommand,
-	listener: net.TcpListener,
+	listenerOpt: ?net.TcpListener,
 ) -> Bool {
 	match cmd {
 		.SendText{ session; text } => {
@@ -390,8 +390,13 @@ fun HandleCommand(
 				CloseSessionHub(var state, opts, evTx, ids[i], "server close", false)
 				i += 1
 			}
-			var l = listener
-			l.Close()
+			match listenerOpt {
+				.Some(listener) => {
+					var l = listener
+					l.Close()
+				}
+				.None => {}
+			}
 			true
 		}
 	}
@@ -402,12 +407,12 @@ fun DrainCommands(
 	opts: EngineIoOptions,
 	evTx: Sender[EngineIoEvent],
 	cmdRx: Receiver[EngineIoCommand],
-	listener: net.TcpListener,
+	listenerOpt: ?net.TcpListener,
 ) -> Bool {
 	for true {
 		match cmdRx.TryRecv() {
 			.Ok(cmd) => {
-				if HandleCommand(var state, opts, evTx, cmd, listener) {
+				if HandleCommand(var state, opts, evTx, cmd, listenerOpt) {
 					return true
 				}
 			}
@@ -502,6 +507,16 @@ pub fun HubLoop(
 	hubRx: Receiver[HubMsg],
 	listener: net.TcpListener,
 ) -> Unit {
+	HubLoopWithListener(opts, cmdRx, evTx, hubRx, .Some(listener))
+}
+
+fun HubLoopWithListener(
+	opts: EngineIoOptions,
+	cmdRx: Receiver[EngineIoCommand],
+	evTx: Sender[EngineIoEvent],
+	hubRx: Receiver[HubMsg],
+	listenerOpt: ?net.TcpListener,
+) -> Unit {
 	let sessions: Map[I64, EngineIoSession] = [:]
 	let sidToSession: Map[String, I64] = [:]
 	let pendingPoll: Map[I64, Sender[HttpReply]] = [:]
@@ -522,7 +537,7 @@ pub fun HubLoop(
 	}
 	let running = true
 	for running {
-		if DrainCommands(var state, opts, evTx, cmdRx, listener) {
+		if DrainCommands(var state, opts, evTx, cmdRx, listenerOpt) {
 			break
 		}
 		var closed = false
