@@ -136,6 +136,64 @@ struct HeaderScan {
 	valid: Bool
 }
 
+@NoGC
+fun SliceAsciiEqLower(bytes: Slice[U8], start: I64, end: I64, lowerTarget: Slice[U8]) -> Bool {
+	var s = start
+	var e = end
+	for s < e && (bytes[s] == b' ' || bytes[s] == b'\t') {
+		s += 1
+	}
+	for e > s && (bytes[e - 1] == b' ' || bytes[e - 1] == b'\t') {
+		e -= 1
+	}
+	let n = e - s
+	if n != lowerTarget.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < n {
+		var b = bytes[s + i]
+		if b >= b'A' && b <= b'Z' {
+			b += 32u8
+		}
+		if b != lowerTarget[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+@NoGC
+fun ParseContentLengthBytes(bytes: Slice[U8], start: I64, end: I64) -> I64 {
+	var s = start
+	var e = end
+	for s < e && (bytes[s] == b' ' || bytes[s] == b'\t') {
+		s += 1
+	}
+	for e > s && (bytes[e - 1] == b' ' || bytes[e - 1] == b'\t') {
+		e -= 1
+	}
+	if s >= e {
+		return -1
+	}
+	var acc: I64 = 0
+	var i = s
+	for i < e {
+		let b = bytes[i]
+		if b < b'0' || b > b'9' {
+			return -1
+		}
+		let digit = (b - b'0') as I64
+		if acc > (9223372036854775807 - digit) / 10 {
+			return -1
+		}
+		acc = acc * 10 + digit
+		i += 1
+	}
+	acc
+}
+
 fun ScanHeaders(headBytes: Slice[U8], headerBlockEnd: I64) -> HeaderScan {
 	let bytes = headBytes
 	var pos: I64 = 0
@@ -155,16 +213,16 @@ fun ScanHeaders(headBytes: Slice[U8], headerBlockEnd: I64) -> HeaderScan {
 		if lineEnd == pos {
 			break
 		}
-		let line = String.FromBytes(bytes[pos..lineEnd])
+		let lineStart = pos
 		pos = lineEnd + 2
 		lineNo += 1
 		if lineNo == 1 {
 			continue
 		}
 		var colon: I64 = -1
-		var ci: I64 = 0
-		for ci < line.Len() {
-			if line.ByteAt(ci) == b':' {
+		var ci = lineStart
+		for ci < lineEnd {
+			if bytes[ci] == b':' {
 				colon = ci
 				break
 			}
@@ -172,28 +230,18 @@ fun ScanHeaders(headBytes: Slice[U8], headerBlockEnd: I64) -> HeaderScan {
 		}
 		if colon < 0 {
 			valid = false
-		} else {
-			let name = line.Slice(0, colon).Trim().ToAsciiLower()
-			let value = line.Slice(colon + 1, line.Len()).Trim()
-			if name == "content-length" {
-				let parsed = match ParseContentLengthLenient(value) {
-					.Some(v) => v
-					.None => {
-						valid = false
-						-1
-					}
-				}
-				if parsed < 0 {
-					valid = false
-				} else if hasCL && parsed != cl {
-					valid = false
-				} else {
-					hasCL = true
-					cl = parsed
-				}
-			} else if name == "transfer-encoding" {
-				hasTE = true
+		} else if SliceAsciiEqLower(bytes, lineStart, colon, b"content-length") {
+			let parsed = ParseContentLengthBytes(bytes, colon + 1, lineEnd)
+			if parsed < 0 {
+				valid = false
+			} else if hasCL && parsed != cl {
+				valid = false
+			} else {
+				hasCL = true
+				cl = parsed
 			}
+		} else if SliceAsciiEqLower(bytes, lineStart, colon, b"transfer-encoding") {
+			hasTE = true
 		}
 	}
 	HeaderScan{
@@ -406,12 +454,9 @@ pub fun ParseQuery(query: String) -> List[struct(String, String)] {
 					k += 1
 				}
 				if eq >= 0 {
-					let key = String.FromBytes(bytes[start..eq])
-					let val = String.FromBytes(bytes[eq + 1..i])
-					out.Push(.(key, val))
+					out.Push(.(query.Slice(start, eq), query.Slice(eq + 1, i)))
 				} else {
-					let key = String.FromBytes(bytes[start..i])
-					out.Push(.(key, ""))
+					out.Push(.(query.Slice(start, i), ""))
 				}
 			}
 			start = i + 1
@@ -449,9 +494,7 @@ pub fun SplitPathQuery(path: String) -> struct(String, String) {
 	if q < 0 {
 		return .(path, "")
 	}
-	let p = String.FromBytes(bytes[0..q])
-	let query = String.FromBytes(bytes[q + 1..n])
-	.(p, query)
+	.(path.Slice(0, q), path.Slice(q + 1, n))
 }
 
 /// Returns the official Engine.IO error message for numeric protocol error code `code`.
@@ -467,39 +510,56 @@ pub fun ErrorMessage(code: I64) -> String {
 	}
 }
 
+const WIRE_HEX_DIGITS: Slice[U8] = b"0123456789abcdef"
+
 fun JsonEscape(s: String) -> String {
-	let sb = StringBuilder.WithCapacity(s.Len() + 8)
+	let bytes = s.Bytes()
+	let n = bytes.Len()
+	var start: I64 = 0
 	var i: I64 = 0
-	for i < s.Len() {
-		let b = s.ByteAt(i)
-		if b == b'"' {
-			sb.Append(#"\""#)
-		} else if b == b'\\' {
-			sb.Append(#"\\"#)
-		} else if b == b'\n' {
-			sb.Append("\\n")
-		} else if b == b'\r' {
-			sb.Append("\\r")
-		} else if b == b'\t' {
-			sb.Append("\\t")
-		} else if b < 0x20u8 {
-			sb.Append("\\u00")
-			let hi = (b >> 4) & 0x0Fu8
-			let lo = b & 0x0Fu8
-			sb.Append(HexDigit(hi))
-			sb.Append(HexDigit(lo))
-		} else {
-			sb.Append(s.Slice(i, i + 1))
+	var sb: ?StringBuilder = .None
+	for i < n {
+		let b = bytes[i]
+		if b == b'"' || b == b'\\' || b < 0x20u8 {
+			let builder = match sb {
+				.Some(existing) => existing
+				.None => {
+					let created = StringBuilder.WithCapacity(n + 8)
+					sb = .Some(created)
+					created
+				}
+			}
+			if i > start {
+				builder.Append(s.Slice(start, i))
+			}
+			if b == b'"' {
+				builder.Append(#"\""#)
+			} else if b == b'\\' {
+				builder.Append(#"\\"#)
+			} else if b == b'\n' {
+				builder.Append("\\n")
+			} else if b == b'\r' {
+				builder.Append("\\r")
+			} else if b == b'\t' {
+				builder.Append("\\t")
+			} else {
+				builder.Append("\\u00")
+				builder.AppendByte(WIRE_HEX_DIGITS[((b as I64) >> 4) & 15])
+				builder.AppendByte(WIRE_HEX_DIGITS[(b as I64) & 15])
+			}
+			start = i + 1
 		}
 		i += 1
 	}
-	sb.Build()
-}
-
-fun HexDigit(v: U8) -> String {
-	let hex = "0123456789abcdef"
-	let idx = v as I64
-	hex.Slice(idx, idx + 1)
+	match sb {
+		.None => s
+		.Some(builder) => {
+			if start < n {
+				builder.Append(s.Slice(start, n))
+			}
+			builder.Build()
+		}
+	}
 }
 
 /// Builds the Engine.IO HTTP error response tuple: `(status, statusText, contentType, body)`.

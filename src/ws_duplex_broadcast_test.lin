@@ -1,0 +1,345 @@
+//! Full-duplex WebSocket push latency, simultaneous reader/writer close race safety,
+//! and mixed WebSocket + HTTP polling broadcast tests.
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import std.net
+import std.testing
+import std.time
+import ws
+
+fun AssertBytesEqual(t: ^testing.Test, got: List[U8], want: List[U8], label: String) {
+	if got.Len() != want.Len() {
+		t.Fail(label + ": byte length mismatch")
+		return
+	}
+	var i: I64 = 0
+	for i < got.Len() {
+		if got[i] != want[i] {
+			t.Fail(label + ": byte mismatch at index " + i.ToString())
+			return
+		}
+		i += 1
+	}
+}
+
+fun WaitConnectedSession(t: ^testing.Test, evRx: Receiver[EngineIoEvent], label: String) -> I64 {
+	var tries: I64 = 0
+	for tries < 20 {
+		match evRx.RecvTimeoutMs(1000) {
+			.Ok(.Connected{ session; sid: _; transport: _ }) => return session
+			.Ok(_) => {}
+			.Empty => {
+				t.Fail(label + ": timed out waiting for Connected")
+				return -1
+			}
+			.Closed => {
+				t.Fail(label + ": event channel closed")
+				return -1
+			}
+		}
+		tries += 1
+	}
+	t.Fail(label + ": exceeded retry limit waiting for Connected")
+	-1
+}
+
+fun ExtractSidFromOpen(openText: String) -> String {
+	if !openText.StartsWith("0") {
+		return ""
+	}
+	let key = #""sid":""#
+	let idx = openText.IndexOf(key) ?? -1
+	if idx < 0 {
+		return ""
+	}
+	let start = idx + key.Len()
+	let rest = openText.Slice(start, openText.Len())
+	let end = rest.IndexOf("\"") ?? -1
+	if end < 0 {
+		return ""
+	}
+	rest.Slice(0, end)
+}
+
+@Test
+fun TestWsDualCoroutinePushLatencyAndCleanExit(t: ^testing.Test) {
+	var opts = EngineIoOptions.Default()
+	opts.pingIntervalMs = 30000
+	opts.pingTimeoutMs = 30000
+	let started = StartTestServer(opts)
+	let server = started.0
+	let port = started.1
+	defer {
+		server.Close()
+	}
+
+	let url = "ws://127.0.0.1:" + port.ToString() + "/socket.io/?EIO=4&transport=websocket"
+	var client = match ws.Connect(url) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("ws.Connect failed: " + e.ToString())
+			return
+		}
+	}
+	client.SetReadTimeoutMs(3000)
+	match client.ReadEvent() {
+		.Ok(.Text(open)) => t.Assert(open.StartsWith(#"0{"sid":"#), "expected open packet, got: " + open)
+		_ => {
+			t.Fail("failed to read open packet")
+			client.Shutdown()
+			return
+		}
+	}
+	let evRx = server.Events()
+	let session = WaitConnectedSession(t, evRx, "latency")
+	if session < 0 {
+		client.Shutdown()
+		return
+	}
+
+	let cmdTx = server.Commands()
+	let rounds: I64 = 10
+	var totalMs: I64 = 0
+	var i: I64 = 0
+	for i < rounds {
+		let msg = "push-" + i.ToString()
+		let t0 = time.Instant.Now()
+		_ = cmdTx <- EngineIoCommand.SendText{ session: session; text: msg }
+		match client.ReadEvent() {
+			.Ok(.Text(got)) => {
+				let elapsedMs = t0.Elapsed().AsMillis()
+				totalMs += elapsedMs
+				t.Equal(got, "4" + msg)
+			}
+			.Ok(_) => t.Fail("unexpected non-text event")
+			.Err(e) => {
+				t.Fail("ReadEvent failed: " + e.ToString())
+				break
+			}
+		}
+		i += 1
+	}
+	let avgMs = totalMs / rounds
+	t.Assert(avgMs < 20, "expected avg push latency < 20 ms, got " + avgMs.ToString() + " ms")
+
+	_ = client.Close(1000, "done")
+	var sawDisc = false
+	var tries: I64 = 0
+	for tries < 10 {
+		match evRx.RecvTimeoutMs(1000) {
+			.Ok(.Disconnected{ session: s; reason: _ }) => {
+				if s == session {
+					sawDisc = true
+					break
+				}
+			}
+			.Ok(_) => {}
+			_ => break
+		}
+		tries += 1
+	}
+	t.Assert(sawDisc, "expected Disconnected event on clean WS close")
+}
+
+@Test
+fun TestWsSimultaneousCloseEmitsWsOutClosedOnceRace(t: ^testing.Test) {
+	// Part A: 8 goroutines racing directly on WsExitFlag across 200 rounds.
+	var r: I64 = 0
+	for r < 200 {
+		let hubCh = Channel[HubMsg].New(64)
+		let hubPair = hubCh.Split()
+		let hubTx = hubPair.0
+		let hubRx = hubPair.1
+		let flag = NewWsExitFlag()
+		let tasks: List[Task[Bool]] = []
+		var w: I64 = 0
+		for w < 8 {
+			let f = flag
+			let tx = hubTx
+			tasks.Push(spawn { EmitWsOutClosedOnce(f, tx, 42) })
+			w += 1
+		}
+		var wonCount: I64 = 0
+		var j: I64 = 0
+		for j < tasks.Len() {
+			if tasks[j].Join() {
+				wonCount += 1
+			}
+			j += 1
+		}
+		t.Equal(wonCount, 1)
+		var msgCount: I64 = 0
+		for true {
+			match hubRx.TryRecv() {
+				.Ok(.WsOutClosed{ session }) => {
+					t.Equal(session, 42)
+					msgCount += 1
+				}
+				.Ok(_) => {}
+				.Empty => break
+				.Closed => break
+			}
+		}
+		t.Equal(msgCount, 1)
+		r += 1
+	}
+
+	// Part B: live RunWsTask simultaneous reader shutdown + writer Close across 8 iterations.
+	var iter: I64 = 0
+	for iter < 8 {
+		var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+			.Ok(l) => l
+			.Err(e) => {
+				t.Fail("listener failed: " + e.ToString())
+				return
+			}
+		}
+		let port = listener.Port() as I64
+		let hubCh = Channel[HubMsg].New(64)
+		let hubPair = hubCh.Split()
+		let hubTx = hubPair.0
+		let hubRx = hubPair.1
+		let outCh = Channel[WsOut].New(16)
+		let outPair = outCh.Split()
+		let outTx = outPair.0
+		let outRx = outPair.1
+		let srvTask = spawn {
+			let tcp = match listener.Accept() {
+				.Ok(s) => s
+				.Err(e) => return "accept err: " + e.ToString()
+			}
+			var wsConn = match ws.AcceptStream(tcp) {
+				.Ok(c) => c
+				.Err(e) => return "accept ws err: " + e.ToString()
+			}
+			RunWsTask(var wsConn, 7, hubTx, outRx)
+			"ok"
+		}
+		let url = "ws://127.0.0.1:" + port.ToString() + "/socket.io/?EIO=4&transport=websocket"
+		let client = match ws.Connect(url) {
+			.Ok(c) => c
+			.Err(e) => {
+				t.Fail("ws.Connect failed: " + e.ToString())
+				listener.Close()
+				return
+			}
+		}
+		// Trigger simultaneous close from both writer side and peer side.
+		let wClose = spawn {
+			_ = outTx.TrySend(WsOut.Close)
+		}
+		let pClose = spawn {
+			var cc = client
+			cc.Shutdown()
+		}
+		_ = wClose.Join()
+		_ = pClose.Join()
+		t.Equal(srvTask.Join(), "ok")
+		listener.Close()
+
+		var wsOutClosedCount: I64 = 0
+		for true {
+			match hubRx.TryRecv() {
+				.Ok(.WsOutClosed{ session }) => {
+					t.Equal(session, 7)
+					wsOutClosedCount += 1
+				}
+				.Ok(_) => {}
+				.Empty => break
+				.Closed => break
+			}
+		}
+		t.Equal(wsOutClosedCount, 1)
+		iter += 1
+	}
+}
+
+@Test
+fun TestBroadcastTextAndBinaryMixedWsAndPolling(t: ^testing.Test) {
+	var opts = EngineIoOptions.Default()
+	opts.pingIntervalMs = 30000
+	opts.pingTimeoutMs = 30000
+	opts.pollingHoldMs = 1500
+	let started = StartTestServer(opts)
+	let server = started.0
+	let port = started.1
+	defer {
+		server.Close()
+	}
+	let evRx = server.Events()
+
+	let url = "ws://127.0.0.1:" + port.ToString() + "/socket.io/?EIO=4&transport=websocket"
+	var ws1 = match ws.Connect(url) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("ws1 connect failed: " + e.ToString())
+			return
+		}
+	}
+	ws1.SetReadTimeoutMs(3000)
+	_ = ws1.ReadEvent()
+	let s1 = WaitConnectedSession(t, evRx, "ws1")
+
+	var ws2 = match ws.Connect(url) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("ws2 connect failed: " + e.ToString())
+			ws1.Shutdown()
+			return
+		}
+	}
+	ws2.SetReadTimeoutMs(3000)
+	_ = ws2.ReadEvent()
+	let s2 = WaitConnectedSession(t, evRx, "ws2")
+
+	let openResp = RawHttp(port, "GET", "/socket.io/?EIO=4&transport=polling", "")
+	t.Equal(openResp.0, 200)
+	let pollSid = ExtractSidFromOpen(openResp.2)
+	t.Assert(pollSid.Len() == 20, "expected 20-char polling sid, got: " + pollSid)
+	let s3 = WaitConnectedSession(t, evRx, "poll1")
+
+	let targets: List[I64] = [s1, s2, s3]
+	let cmdTx = server.Commands()
+
+	// Broadcast text across 2 WS + 1 polling session.
+	_ = cmdTx <- EngineIoCommand.BroadcastText{ sessions: targets; text: "hello-broadcast" }
+	match ws1.ReadEvent() {
+		.Ok(.Text(m)) => t.Equal(m, "4hello-broadcast")
+		_ => t.Fail("ws1 did not receive broadcast text")
+	}
+	match ws2.ReadEvent() {
+		.Ok(.Text(m)) => t.Equal(m, "4hello-broadcast")
+		_ => t.Fail("ws2 did not receive broadcast text")
+	}
+	let pollText = RawHttp(port, "GET", "/socket.io/?EIO=4&transport=polling&sid=" + pollSid, "")
+	t.Equal(pollText.0, 200)
+	t.Equal(pollText.2, "4hello-broadcast")
+
+	// Broadcast binary across 2 WS + 1 polling session.
+	let payload: List[U8] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8, 0x01u8]
+	_ = cmdTx <- EngineIoCommand.BroadcastBinary{ sessions: targets; data: payload }
+	match ws1.ReadEvent() {
+		.Ok(.Binary(b)) => AssertBytesEqual(t, b, payload, "ws1 binary broadcast")
+		_ => t.Fail("ws1 did not receive broadcast binary")
+	}
+	match ws2.ReadEvent() {
+		.Ok(.Binary(b)) => AssertBytesEqual(t, b, payload, "ws2 binary broadcast")
+		_ => t.Fail("ws2 did not receive broadcast binary")
+	}
+	let pollBin = RawHttp(port, "GET", "/socket.io/?EIO=4&transport=polling&sid=" + pollSid, "")
+	t.Equal(pollBin.0, 200)
+	match DecodePollingPayload(pollBin.2) {
+		.Ok(pkts) => {
+			t.Equal(pkts.Len(), 1)
+			match pkts[0] {
+				.MessageBinary(b) => AssertBytesEqual(t, b, payload, "polling binary broadcast")
+				_ => t.Fail("expected MessageBinary in polling response")
+			}
+		}
+		.Err(e) => t.Fail("DecodePollingPayload failed: " + e.ToString())
+	}
+
+	ws1.Shutdown()
+	ws2.Shutdown()
+}

@@ -3,8 +3,7 @@
 //! Check from the package root:
 //!   lin check --deny-warnings examples/echo_server.lin
 
-// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-081 (`import engine_io` fails with PKG009 for hyphenated package names in Lin 0.21.0); use `import src as engine_io`.
-import src as engine_io
+import engine_io
 
 pub fun Main() -> I64 {
 	var server = match engine_io.EngineIoServer.New(engine_io.EngineIoOptions.Default()) {

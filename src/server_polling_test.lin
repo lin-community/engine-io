@@ -1,0 +1,167 @@
+//! Engine.IO polling binary, payload limits, concurrent GET, and heartbeat loopback tests.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+import std.time
+
+@Test
+fun TestPollingBinaryBothWays(t: ^testing.Test) {
+	let srv = StartTestServer(EngineIoOptions.Default())
+	let server = srv.0
+	let port = srv.1
+	let hs = DoPollingHandshake(t, server, port)
+	let session = hs.0
+	let sid = hs.1
+	let path = "/socket.io/?EIO=4&transport=polling&sid=" + sid
+	let r = RawHttp(port, "POST", path, "bAQIDBA==")
+	t.Equal(r.0, 200)
+	t.Equal(r.2, "ok")
+	let ev = WaitEvent(t, server, 2000, "MessageBinary inbound")
+	match ev {
+		.MessageBinary{ session: s; data } => {
+			t.Equal(s, session)
+			t.Equal(data.Len(), 4)
+			t.Equal(data[0], 1 as U8)
+			t.Equal(data[1], 2 as U8)
+			t.Equal(data[2], 3 as U8)
+			t.Equal(data[3], 4 as U8)
+		}
+		_ => t.Fail("expected MessageBinary inbound")
+	}
+	let binaryOut: List[U8] = [9, 8]
+	match server.Commands().TrySend(EngineIoCommand.SendBinary{ session: session; data: binaryOut }) {
+		.Ok => {}
+		_ => t.Fail("SendBinary command rejected")
+	}
+	let g = RawHttp(port, "GET", path, "")
+	t.Equal(g.0, 200)
+	t.Equal(g.2, "bCQg=")
+	server.Close()
+}
+
+@Test
+fun TestPollingPayloadTooLarge(t: ^testing.Test) {
+	let opts = EngineIoOptions{ maxPayloadBytes: 1024; maxHttpBodyBytes: 2000 }
+	let srv = StartTestServer(opts)
+	let server = srv.0
+	let port = srv.1
+	let hs = DoPollingHandshake(t, server, port)
+	let sid = hs.1
+	let path = "/socket.io/?EIO=4&transport=polling&sid=" + sid
+	let big = "4" + "x".Repeat(1099)
+	let r = RawHttp(port, "POST", path, big)
+	t.Equal(r.0, 413)
+	t.Equal(r.2, "payload too large")
+	let ev = WaitEvent(t, server, 2000, "Disconnected payload too large")
+	match ev {
+		.Disconnected{ reason } => t.Equal(reason, "payload too large")
+		_ => t.Fail("expected Disconnected")
+	}
+	let stats = server.Stats()
+	t.Equal(stats.activeSessions, 0)
+	let g = RawHttp(port, "GET", path, "")
+	t.Equal(g.0, 400)
+	AssertErrorBody(t, g.2, 1, "Session ID unknown")
+	server.Close()
+}
+
+@Test
+fun TestPollingBadPayloadClosesSession(t: ^testing.Test) {
+	let srv = StartTestServer(EngineIoOptions.Default())
+	let server = srv.0
+	let port = srv.1
+	let hs = DoPollingHandshake(t, server, port)
+	let sid = hs.1
+	let path = "/socket.io/?EIO=4&transport=polling&sid=" + sid
+	let r = RawHttp(port, "POST", path, "b@@@")
+	t.Equal(r.0, 400)
+	AssertErrorBody(t, r.2, 3, "Bad request")
+	let ev = WaitEvent(t, server, 2000, "Disconnected bad payload")
+	match ev {
+		.Disconnected{ reason } => t.Equal(reason, "bad payload")
+		_ => t.Fail("expected Disconnected bad payload")
+	}
+	server.Close()
+}
+
+@Test
+fun TestPollingConcurrentGet(t: ^testing.Test) {
+	let opts = EngineIoOptions{ pollingHoldMs: 1000 }
+	let srv = StartTestServer(opts)
+	let server = srv.0
+	let port = srv.1
+	let hs = DoPollingHandshake(t, server, port)
+	let session = hs.0
+	let sid = hs.1
+	let path = "/socket.io/?EIO=4&transport=polling&sid=" + sid
+	let rx1 = SpawnHttpGet(port, path)
+	time.SleepMillis(50)
+	let r2 = RawHttp(port, "GET", path, "")
+	t.Equal(r2.0, 400)
+	AssertErrorBody(t, r2.2, 3, "Bad request")
+	match server.Commands().TrySend(EngineIoCommand.SendText{ session: session; text: "x" }) {
+		.Ok => {}
+		_ => t.Fail("SendText rejected")
+	}
+	let p1 = WaitHttpPair(t, rx1, 2000, "first concurrent GET")
+	t.Equal(p1.0, 200)
+	t.Equal(p1.1, "4x")
+	server.Close()
+}
+
+@Test
+fun TestHeartbeatPingPong(t: ^testing.Test) {
+	let opts = EngineIoOptions{ pingIntervalMs: 100; pingTimeoutMs: 300 }
+	let srv = StartTestServer(opts)
+	let server = srv.0
+	let port = srv.1
+	let hs = DoPollingHandshake(t, server, port)
+	let sid = hs.1
+	let path = "/socket.io/?EIO=4&transport=polling&sid=" + sid
+	let rx = SpawnHttpGet(port, path)
+	let p = WaitHttpPair(t, rx, 500, "heartbeat ping")
+	t.Equal(p.0, 200)
+	t.Equal(p.1, "2")
+	let pr = RawHttp(port, "POST", path, "3")
+	t.Equal(pr.0, 200)
+	t.Equal(pr.2, "ok")
+	let mr = RawHttp(port, "POST", path, "4alive")
+	t.Equal(mr.0, 200)
+	t.Equal(mr.2, "ok")
+	let ev = WaitEvent(t, server, 1000, "MessageText alive")
+	match ev {
+		.MessageText{ text: txt } => t.Equal(txt, "alive")
+		_ => t.Fail("expected MessageText alive after pong")
+	}
+	let stats = server.Stats()
+	t.Equal(stats.activeSessions, 1)
+	server.Close()
+}
+
+@Test
+fun TestHeartbeatPingTimeout(t: ^testing.Test) {
+	let opts = EngineIoOptions{ pingIntervalMs: 100; pingTimeoutMs: 300 }
+	let srv = StartTestServer(opts)
+	let server = srv.0
+	let port = srv.1
+	let hs = DoPollingHandshake(t, server, port)
+	let sid = hs.1
+	let path = "/socket.io/?EIO=4&transport=polling&sid=" + sid
+	let rx = SpawnHttpGet(port, path)
+	let p = WaitHttpPair(t, rx, 500, "heartbeat ping")
+	t.Equal(p.0, 200)
+	t.Equal(p.1, "2")
+	let start = time.Instant.Now()
+	let ev = WaitEvent(t, server, 800, "ping timeout Disconnected")
+	let elapsed = start.Elapsed().AsMillis()
+	match ev {
+		.Disconnected{ reason } => t.Equal(reason, "ping timeout")
+		_ => t.Fail("expected Disconnected ping timeout")
+	}
+	t.Assert(elapsed <= 500, "ping timeout should occur within pingTimeoutMs+200ms, took " + elapsed.ToString() + "ms")
+	let g = RawHttp(port, "GET", path, "")
+	t.Equal(g.0, 400)
+	AssertErrorBody(t, g.2, 1, "Session ID unknown")
+	server.Close()
+}
