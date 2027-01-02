@@ -4,7 +4,7 @@
 
 纯 Lin 实现的 Engine.IO 协议 v4 服务端传输层：HTTP 长轮询、WebSocket、握手、服务端心跳（ping/pong）、二进制消息以及 polling 到 WebSocket 升级。它是 `socket-io` 的传输底层，也可被其它实时协议直接复用。
 
-- 包名：`lin-community/engine-io` `0.1.5`
+- 包名：`lin-community/engine-io` `0.1.9`
 - 依赖：`lin-community/ws >=0.5.0`、`lin-community/smart-http ^0.1.0`（可选 `SmartEngineIoAdapter`）与标准库（`std.net`、`std.tls`、`std.http`、`std.encoding`、`std.time`、`std.rand`）
 - 纯 Lin：零 FFI、零 `unsafe`、零第三方原生库
 - 协议：Engine.IO protocol **v4**（`engine.io-client@6.x`，已用 `engine.io-client@6.6.3` 互通验证）
@@ -13,11 +13,11 @@
 
 ```toml
 [dependencies]
-"lin-community/engine-io" = ">=0.1.5"
+"lin-community/engine-io" = ">=0.1.9"
 ```
 
 ```bash
-lin add lin-community/engine-io --version ">=0.1.5"
+lin add lin-community/engine-io --version ">=0.1.9"
 ```
 
 ## 快速开始
